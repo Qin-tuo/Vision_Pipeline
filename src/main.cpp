@@ -14,11 +14,13 @@
 #include <iomanip>
 #include <string>
 #include <time.h>
+#include <fstream>
 #include <vector>
 
 #include <drm_fourcc.h>
 #include <linux/videodev2.h>
 
+#include "accel/mpp_encoder.hpp"
 #include "accel/rga_processor.hpp"
 #include "accel/rknn_engine.hpp"
 #include "capture/mock_camera.hpp"
@@ -27,6 +29,8 @@
 #include "core/metrics.hpp"
 #include "display/drm_compositor.hpp"
 #include "display/osd_renderer.hpp"
+#include "net/eth_transport.hpp"
+#include "net/rtsp_pusher.hpp"
 #include "sync/frame_syncer.hpp"
 
 namespace {
@@ -45,6 +49,36 @@ void installSignalHandlers() {
     sa.sa_flags = 0;
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
+    // 忽略 SIGPIPE，避免 RTSP/TCP 远端断开直接杀死进程
+    std::signal(SIGPIPE, SIG_IGN);
+}
+
+// 在编码器私有 NV12 缓冲副本上烧录轻量绿色状态条/演示边框（严禁触碰共享 V4L2 NV12）
+void burnPrivateNv12Marker(vp::DumbBuffer& priv_nv12, uint64_t frame_seq) {
+    if (!priv_nv12.map || priv_nv12.width < 320 || priv_nv12.height < 120) {
+        return;
+    }
+    uint8_t* y_plane = priv_nv12.map;
+    uint8_t* uv_plane = priv_nv12.map + static_cast<size_t>(priv_nv12.pitch) * priv_nv12.height;
+    const int x0 = 24;
+    const int y0 = 24;
+    const int w = 240;
+    const int h = 28;
+    for (int y = y0; y < y0 + h; ++y) {
+        std::memset(y_plane + static_cast<size_t>(y) * priv_nv12.pitch + x0, 210, w);
+        if ((y & 1) == 0) {
+            uint8_t* uv = uv_plane + static_cast<size_t>(y / 2) * priv_nv12.pitch + x0;
+            for (int i = 0; i < w; i += 2) {
+                uv[i] = 60;      // U
+                uv[i + 1] = 100; // V -> 亮绿标记条
+            }
+        }
+    }
+    // 动态进度游标指示实时编码帧号
+    int cursor_x = x0 + static_cast<int>((frame_seq * 4) % (w - 16));
+    for (int y = y0 + 4; y < y0 + h - 4; ++y) {
+        std::memset(y_plane + static_cast<size_t>(y) * priv_nv12.pitch + cursor_x, 255, 16);
+    }
 }
 
 uint64_t monotonicNowNs() {
@@ -67,6 +101,21 @@ bool parseU64Arg(const char* text, uint64_t& out) {
     out = static_cast<uint64_t>(val);
     return true;
 }
+
+bool parseHostPort(const std::string& text, std::string& host, uint16_t& port) {
+    auto pos = text.rfind(':');
+    if (pos == std::string::npos || pos == 0 || pos + 1 >= text.size()) {
+        return false;
+    }
+    uint64_t p = 0;
+    if (!parseU64Arg(text.substr(pos + 1).c_str(), p) || p == 0 || p > 65535) {
+        return false;
+    }
+    host = text.substr(0, pos);
+    port = static_cast<uint16_t>(p);
+    return true;
+}
+
 
 struct AppOptions {
     std::string mode = "m1";
@@ -99,6 +148,14 @@ struct AppOptions {
     // M5 RGA + RKNN options
     std::string rknn_model;
     vp::NpuCoreMode npu_core = vp::NpuCoreMode::kAuto;
+    // M6 MPP + RTSP/WebRTC + Eth options
+    std::string encode_codec = "none";  // none | h264 | h265 | mjpeg
+    uint32_t bitrate_kbps = 4000;
+    bool encode_osd = false;
+    std::string record_path;
+    std::string rtsp_url;
+    std::string eth_udp;
+    std::string eth_tcp;
 };
 
 void printUsage(const char* prog) {
@@ -116,6 +173,13 @@ void printUsage(const char* prog) {
               << "  --rotate <0|90|180|270>          0/180 via sensor, 90/270 via RGA 2D hardware\n"
               << "  --rknn-model <path>              Enable M5 async RGA+RKNN zero-copy inference\n"
               << "  --npu-core <auto|0|1|01>         RKNN NPU core mask (default: auto)\n"
+              << "  --encode <none|h264|h265|mjpeg>  Enable M6 MPP hardware encoder\n"
+              << "  --bitrate-kbps <100..50000>      MPP CBR bitrate kbps (default: 4000)\n"
+              << "  --encode-osd                     Burn marker onto RGA-copied private NV12 buffer\n"
+              << "  --record <path>                  Save raw encoded bitstream to file\n"
+              << "  --rtsp-url <rtsp://...>          Push H264/H265 to MediaMTX (RTSP+WebRTC)\n"
+              << "  --eth-udp <ip:port>              Send VP01 framed packets/meta over UDP\n"
+              << "  --eth-tcp <ip:port>              Send VP01 framed packets/meta over TCP\n"
               << "  --flip <none|h|v|hv>             Sensor mirror/flip (XOR combined with --rotate)\n"
               << "  --sensor-subdev <path>           Override sensor subdev path (default: auto)\n"
               << "  --osd                            Enable M3 dual-plane ARGB8888 hardware OSD\n"
@@ -591,9 +655,14 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
                   << " fb_ids=[" << dumb_bufs[0].fb_id << ", " << dumb_bufs[1].fb_id << "]\n";
     }
 
-    // M5: RGA 2D 加速器（用于 90/270 旋转与 RKNN 零拷贝预处理）
+    // M5/M6: RGA 2D 加速器（用于 90/270 旋转、RKNN 零拷贝预处理及编码私有拷贝）
+    const bool enable_encode = (opts.encode_codec != "none");
+    if (enable_encode && !zerocopy) {
+        std::cerr << "[CLI] --encode requires --mode zerocopy\n";
+        return 2;
+    }
     vp::RgaProcessor rga;
-    const bool need_rga = rga_rotate || !opts.rknn_model.empty();
+    const bool need_rga = rga_rotate || !opts.rknn_model.empty() || (enable_encode && opts.encode_osd);
     if (need_rga && !rga.init()) {
         for (auto& s : camera.slots()) display.releaseDmabuf(s);
         return 1;
@@ -604,9 +673,17 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
     uint32_t rot_w = rga_rotate ? camera.height() : camera.width();
     uint32_t rot_h = rga_rotate ? camera.width() : camera.height();
 
+    vp::DumbBuffer enc_priv_buf;
+    int enc_priv_fd = -1;
+
     vp::DumbBuffer osd_bufs[2];
     vp::OsdRenderer osd_renderer(2);
     auto release_all_buffers = [&]() {
+        if (enc_priv_fd >= 0) {
+            close(enc_priv_fd);
+            enc_priv_fd = -1;
+        }
+        display.destroyDumbBuffer(enc_priv_buf);
         for (int i = 0; i < 2; ++i) {
             if (rot_fds[i] >= 0) {
                 close(rot_fds[i]);
@@ -653,6 +730,85 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
         if (!rknn->init()) {
             release_all_buffers();
             return 1;
+        }
+    }
+
+    // M6: MPP 硬件编码器 + 可选私有 NV12 烧录缓冲 + MediaMTX RTSP + VP01 Eth 传输
+    std::unique_ptr<vp::MppEncoder> encoder;
+    std::unique_ptr<vp::RtspPusher> rtsp_pusher;
+    std::unique_ptr<vp::IEthTransport> eth_tx;
+    std::ofstream record_file;
+    vp::CodecType enc_codec = vp::CodecType::kH264;
+    if (enable_encode) {
+        if (opts.encode_codec == "h265") enc_codec = vp::CodecType::kH265;
+        else if (opts.encode_codec == "mjpeg") enc_codec = vp::CodecType::kMjpeg;
+        else enc_codec = vp::CodecType::kH264;
+
+        if (opts.encode_osd) {
+            if (!display.createNv12DumbBuffer(camera.width(), camera.height(), enc_priv_buf) ||
+                !display.exportDumbBufferDmabuf(enc_priv_buf, enc_priv_fd)) {
+                release_all_buffers();
+                return 1;
+            }
+            std::cout << "[" << tag << "] Created private NV12 encode-OSD buffer fd="
+                      << enc_priv_fd << " pitch=" << enc_priv_buf.pitch << "\n";
+        }
+
+        vp::MppEncoder::Config ec;
+        ec.width = camera.width();
+        ec.height = camera.height();
+        ec.stride = opts.encode_osd ? enc_priv_buf.pitch : camera.stride();
+        ec.fps = 30;
+        ec.bitrate_kbps = opts.bitrate_kbps;
+        ec.gop = 30;
+        ec.codec = enc_codec;
+        encoder = std::make_unique<vp::MppEncoder>(ec);
+        if (!encoder->init()) {
+            release_all_buffers();
+            return 1;
+        }
+
+        if (!opts.record_path.empty()) {
+            record_file.open(opts.record_path, std::ios::binary | std::ios::trunc);
+            if (!record_file.is_open()) {
+                std::cerr << "[M6] Failed to open record file: " << opts.record_path << "\n";
+                release_all_buffers();
+                return 1;
+            }
+        }
+        if (!opts.rtsp_url.empty()) {
+            rtsp_pusher = std::make_unique<vp::RtspPusher>();
+            if (!rtsp_pusher->start(opts.rtsp_url, enc_codec, 30)) {
+                release_all_buffers();
+                return 1;
+            }
+        }
+        if (!opts.eth_udp.empty()) {
+            std::string host;
+            uint16_t port = 0;
+            if (!parseHostPort(opts.eth_udp, host, port)) {
+                std::cerr << "[CLI] Invalid --eth-udp: " << opts.eth_udp << "\n";
+                release_all_buffers();
+                return 2;
+            }
+            eth_tx = std::make_unique<vp::UdpEthTransport>(host, port);
+            if (!eth_tx->open()) {
+                release_all_buffers();
+                return 1;
+            }
+        } else if (!opts.eth_tcp.empty()) {
+            std::string host;
+            uint16_t port = 0;
+            if (!parseHostPort(opts.eth_tcp, host, port)) {
+                std::cerr << "[CLI] Invalid --eth-tcp: " << opts.eth_tcp << "\n";
+                release_all_buffers();
+                return 2;
+            }
+            eth_tx = std::make_unique<vp::TcpEthTransport>(host, port);
+            if (!eth_tx->open()) {
+                release_all_buffers();
+                return 1;
+            }
         }
     }
 
@@ -729,8 +885,69 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
                     ai_rga_us_sum.fetch_add(res.rga_time_us, std::memory_order_relaxed);
                     ai_infer_us_sum.fetch_add(res.infer_time_us, std::memory_order_relaxed);
                     ai_count.fetch_add(1, std::memory_order_relaxed);
+                    if (eth_tx) {
+                        eth_tx->sendInferResult(res);
+                    }
                     std::lock_guard<std::mutex> lk(ai_res_mutex);
                     latest_ai = std::move(res);
+                }
+            }
+        });
+    }
+
+    // M6 独立 MPP 硬编码线程（LeakyQueue(2) 隔离背压，绝不阻塞显示与 AI）
+    vp::LeakyQueue<vp::VideoFramePtr> enc_queue(2);
+    std::atomic<uint64_t> enc_frames{0};
+    std::atomic<uint64_t> enc_bytes{0};
+    std::atomic<uint64_t> enc_us_sum{0};
+    std::atomic<uint64_t> enc_keyframes{0};
+    std::thread enc_thread;
+    if (encoder) {
+        enc_thread = std::thread([&]() {
+            vp::VideoFramePtr ef;
+            while (enc_queue.pop(ef)) {
+                if (!ef || ef->dmabuf_fd < 0) {
+                    continue;
+                }
+                int src_fd = ef->dmabuf_fd;
+                size_t src_sz = ef->size_bytes;
+                if (opts.encode_osd && enc_priv_fd >= 0) {
+                    // 安全隔离：先用 RGA 硬件拷贝到编码器私有 NV12，再在私有副本上绘制标记
+                    if (!rga.copyNv12(ef->dmabuf_fd, ef->width, ef->height, ef->stride,
+                                      enc_priv_fd, enc_priv_buf.pitch, nullptr)) {
+                        continue;
+                    }
+                    burnPrivateNv12Marker(enc_priv_buf, ef->sequence);
+                    src_fd = enc_priv_fd;
+                    src_sz = static_cast<size_t>(enc_priv_buf.size);
+                }
+
+                uint32_t cam_id = ef->cam_id;
+                uint64_t seq = ef->sequence;
+                uint64_t pts = ef->pts_ns;
+                vp::EncodedPacket pkt;
+                uint32_t enc_us = 0;
+                bool ok = encoder->encodeDmabuf(src_fd, src_sz, cam_id, seq, pts, pkt, &enc_us);
+                ef.reset();  // 编码完成后立即释放 V4L2 源帧归还采集池
+                if (!ok) {
+                    continue;
+                }
+
+                enc_frames.fetch_add(1, std::memory_order_relaxed);
+                enc_bytes.fetch_add(pkt.payload.size(), std::memory_order_relaxed);
+                enc_us_sum.fetch_add(enc_us, std::memory_order_relaxed);
+                if (pkt.is_keyframe) {
+                    enc_keyframes.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (record_file.is_open()) {
+                    record_file.write(reinterpret_cast<const char*>(pkt.payload.data()),
+                                      static_cast<std::streamsize>(pkt.payload.size()));
+                }
+                if (rtsp_pusher) {
+                    rtsp_pusher->push(pkt);
+                }
+                if (eth_tx) {
+                    eth_tx->sendPacket(pkt);
                 }
             }
         });
@@ -872,6 +1089,9 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
                     if (rknn) {
                         // 投递浅拷贝 shared_ptr 给异步 AI 线程（不阻塞主显示循环）
                         ai_queue.push(frame);
+                    }
+                    if (encoder) {
+                        enc_queue.push(frame);
                     }
                     uint32_t fb_id = 0;
                     if (rga_rotate) {
@@ -1016,6 +1236,17 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
                 << " osd_only=" << st.osd_only_flips;
             extra = oss.str();
         }
+        if (encoder) {
+            uint64_t ef = enc_frames.load(std::memory_order_relaxed);
+            double avg_e = ef ? static_cast<double>(enc_us_sum.load()) / ef : 0.0;
+            std::ostringstream eoss;
+            eoss << std::fixed << std::setprecision(1)
+                 << " enc=" << ef
+                 << " enc_us=" << avg_e
+                 << " kb=" << (enc_bytes.load() / 1024)
+                 << " enc_drop=" << enc_queue.droppedCount();
+            extra += eoss.str();
+        }
         if (rknn) {
             uint64_t cnt = ai_count.load(std::memory_order_relaxed);
             double avg_r = cnt ? static_cast<double>(ai_rga_us_sum.load()) / cnt : 0.0;
@@ -1083,6 +1314,31 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
             << " osd_only_flips=" << st.osd_only_flips;
         summary_extra = oss.str();
     }
+    if (encoder) {
+        enc_queue.stop(/*drop_pending=*/true);
+        if (enc_thread.joinable()) enc_thread.join();
+        if (rtsp_pusher) rtsp_pusher->stop();
+        if (record_file.is_open()) record_file.close();
+        uint64_t ef = enc_frames.load();
+        double total_sec = std::max(1e-9, static_cast<double>(end_now_ns - start_ns) / 1e9);
+        double avg_e = ef ? static_cast<double>(enc_us_sum.load()) / ef : 0.0;
+        double mbps = (static_cast<double>(enc_bytes.load()) * 8.0) / (total_sec * 1e6);
+        std::ostringstream eoss;
+        eoss << std::fixed << std::setprecision(2)
+             << " enc_codec=" << opts.encode_codec
+             << " enc_fps=" << (static_cast<double>(ef) / total_sec)
+             << " enc_frames=" << ef
+             << " enc_kf=" << enc_keyframes.load()
+             << " enc_mbps=" << mbps
+             << " avg_enc_us=" << avg_e
+             << " enc_drop=" << enc_queue.droppedCount();
+        if (eth_tx) {
+            eoss << " eth_pkts=" << eth_tx->packetsSent()
+                 << " eth_err=" << eth_tx->sendErrors();
+            eth_tx->close();
+        }
+        summary_extra += eoss.str();
+    }
     if (rknn) {
         ai_queue.stop(/*drop_pending=*/true);
         if (ai_thread.joinable()) ai_thread.join();
@@ -1116,6 +1372,7 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
     st.on_screen_frame.reset();
     release_all_buffers();
     camera.stop();
+    encoder.reset();
     rknn.reset();
     camera.cleanup();
     display.cleanup();
@@ -1571,6 +1828,30 @@ int main(int argc, char** argv) {
                 std::cerr << "[CLI] Invalid --npu-core: " << v << " (auto|0|1|01)\n";
                 return 2;
             }
+        } else if (std::strcmp(arg, "--encode") == 0 && i + 1 < argc) {
+            std::string v = argv[++i];
+            if (v == "none" || v == "h264" || v == "h265" || v == "mjpeg") {
+                opts.encode_codec = v;
+            } else {
+                std::cerr << "[CLI] Invalid --encode: " << v << " (none|h264|h265|mjpeg)\n";
+                return 2;
+            }
+        } else if (std::strcmp(arg, "--bitrate-kbps") == 0 && i + 1 < argc) {
+            if (!parseU64Arg(argv[++i], num) || num < 100 || num > 50000) {
+                std::cerr << "[CLI] Invalid --bitrate-kbps (100..50000)\n";
+                return 2;
+            }
+            opts.bitrate_kbps = static_cast<uint32_t>(num);
+        } else if (std::strcmp(arg, "--encode-osd") == 0) {
+            opts.encode_osd = true;
+        } else if (std::strcmp(arg, "--record") == 0 && i + 1 < argc) {
+            opts.record_path = argv[++i];
+        } else if (std::strcmp(arg, "--rtsp-url") == 0 && i + 1 < argc) {
+            opts.rtsp_url = argv[++i];
+        } else if (std::strcmp(arg, "--eth-udp") == 0 && i + 1 < argc) {
+            opts.eth_udp = argv[++i];
+        } else if (std::strcmp(arg, "--eth-tcp") == 0 && i + 1 < argc) {
+            opts.eth_tcp = argv[++i];
         } else if (std::strcmp(arg, "--flip") == 0 && i + 1 < argc) {
             std::string v = argv[++i];
             if (v == "none" || v == "h" || v == "v" || v == "hv") {

@@ -7,7 +7,7 @@
 - **M3（✅）**：`DrmCompositor` 双 Plane（`NV12` 视频层 + `ARGB8888` 透明 OSD 层）+ 脏矩形渲染器
 - **M4（✅）**：`MockCameraSource` + `FrameSyncer` 三路时间滑窗同步（`max_skew_ms=25ms` + 断流/恢复降级）
 - **M5（✅）**：锁定 `/usr/lib/librga.so` 的 `RgaProcessor` + `RknnEngine`（RKNN 2.1.0 零拷贝异步推理）+ RGA `90°/270°` 旋转
-- **M6（待）**：带框 `MppEncoder` 硬编 + `MediaMTX`（RTSP/WebRTC）+ Eth 传图 + 2h 烤机
+- **M6（✅）**：带标记隔离拷贝 `MppEncoder`（H.264/H.265/MJPEG）+ `MediaMTX`（RTSP/WebRTC）+ `VP01` Eth UDP/TCP + 烤机脚本
 
 ## 目录结构
 
@@ -61,6 +61,14 @@ sudo ./build/vision_app --mode multicam --cams 3 --mock-drop-cam 2 --mock-drop-a
 sudo ./build/vision_app --mode zerocopy --osd --rknn-model /usr/share/RK3576/mobilenet_v1.rknn --npu-core auto --duration 8
 sudo ./build/vision_app --mode zerocopy --osd --rknn-model /usr/share/RK3576/mobilenet_v1.rknn --npu-core 01 --duration 8
 sudo ./build/vision_app --mode zerocopy --rotate 90 --duration 5
+
+# M6: 全栈闭环（V4L2 零拷贝 + 双图层 OSD + RKNN + MPP H.264 + MediaMTX RTSP/WebRTC + VP01 UDP）
+mediamtx scripts/mediamtx.yml &
+sudo ./build/vision_app --mode zerocopy --osd   --rknn-model /usr/share/RK3576/mobilenet_v1.rknn --npu-core 01   --encode h264 --encode-osd --rtsp-url rtsp://127.0.0.1:8554/vision   --eth-udp 127.0.0.1:5000 --duration 30
+# 浏览器打开 http://<板子IP>:8889/vision/ 即可低延迟观看 WebRTC 实时画面
+
+# M6: 2 小时无人值守烤机脚本（监控 RSS、FD、DMA-BUF videobuf2 泄漏）
+sudo ./scripts/soak_test.sh 7200
 ```
 
 ## RK3576 旋转/镜像硬件约束说明

@@ -8,6 +8,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(DRM REQUIRED IMPORTED_TARGET libdrm)
+pkg_check_modules(MPP REQUIRED IMPORTED_TARGET rockchip_mpp)
 find_package(Threads REQUIRED)
 
 # 显式锁定 RK3576 2025 新版 librga (1.10.1_[10])，避免误链接 /usr/lib/aarch64-linux-gnu 旧版
@@ -30,6 +31,9 @@ add_executable(vision_app
     src/display/osd_renderer.cpp
     src/accel/rga_processor.cpp
     src/accel/rknn_engine.cpp
+    src/accel/mpp_encoder.cpp
+    src/net/rtsp_pusher.cpp
+    src/net/eth_transport.cpp
 )
 
 target_include_directories(vision_app PRIVATE
@@ -38,6 +42,7 @@ target_include_directories(vision_app PRIVATE
 
 target_include_directories(vision_app SYSTEM PRIVATE
     /usr/include/rga
+    /usr/include/rockchip
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/rknn/include
 )
 
@@ -49,6 +54,7 @@ target_compile_options(vision_app PRIVATE
 
 target_link_libraries(vision_app PRIVATE
     PkgConfig::DRM
+    PkgConfig::MPP
     ${RGA_LIB}
     ${RKNN_LIB}
     Threads::Threads

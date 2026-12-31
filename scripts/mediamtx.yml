@@ -1,0 +1,16 @@
+# MediaMTX lightweight config for vision_pipeline (RTSP :8554 + WebRTC :8889)
+logLevel: warn
+rtsp: yes
+rtspAddress: :8554
+rtspTransports: [tcp, udp]
+
+hls: no
+rtmp: no
+srt: no
+
+webrtc: yes
+webrtcAddress: :8889
+webrtcLocalUDPAddress: :8189
+
+paths:
+  all_others:
