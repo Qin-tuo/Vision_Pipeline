@@ -10,19 +10,43 @@
 
 namespace vp {
 
-struct DrmConfig {
-    std::string device = "/dev/dri/card0";
-    uint32_t connector_id = 0;  // 0 表示自动选择首个 connected 的 Connector
-    uint32_t plane_id = 0;      // 0 表示自动选择满足 possible_crtcs 的 Primary Plane
-    uint32_t width = 1024;
-    uint32_t height = 600;
+struct Rect {
+    uint32_t x = 0;
+    uint32_t y = 0;
+    uint32_t w = 0;
+    uint32_t h = 0;
 };
 
-/** 第 1 关（M1）Dumb Buffer 描述符（用于无摄像头独立验证 60fps Atomic 翻页）。 */
+enum class ColorRange {
+    kAuto,
+    kLimited,
+    kFull,
+};
+
+enum class ColorEncoding {
+    kDefault,
+    kBt601,
+    kBt709,
+};
+
+struct DrmConfig {
+    std::string device = "/dev/dri/card0";
+    uint32_t connector_id = 0;     // 0 表示自动选择首个 connected 的 Connector
+    uint32_t plane_id = 0;         // 0 表示自动选择满足 possible_crtcs 的 Primary Plane
+    uint32_t width = 1920;
+    uint32_t height = 1080;
+    uint32_t refresh_hz = 60;
+    uint32_t required_format = 0;  // 0 表示不限制；M2 传 DRM_FORMAT_NV12
+    ColorRange color_range = ColorRange::kAuto;
+    ColorEncoding color_encoding = ColorEncoding::kDefault;
+};
+
+/** Dumb Buffer 描述符（M1 XRGB8888 彩条 / M2 copy 模式 NV12 显示缓冲）。 */
 struct DumbBuffer {
     uint32_t width = 0;
     uint32_t height = 0;
-    uint32_t pitch = 0;      // 行字节跨度（写像素必须按 pitch，禁止假定 width * 4）
+    uint32_t pitch = 0;      // 行字节跨度（写像素必须按 pitch，禁止假定 width 或 width * 4）
+    uint32_t fourcc = 0;
     uint64_t size = 0;
     uint32_t handle = 0;
     uint32_t fb_id = 0;
@@ -36,7 +60,7 @@ struct DrmPropIds {
     // CRTC
     uint32_t crtc_active = 0;
     uint32_t crtc_mode_id = 0;
-    // Primary Plane
+    // Plane (必选)
     uint32_t plane_fb_id = 0;
     uint32_t plane_crtc_id = 0;
     uint32_t plane_src_x = 0;
@@ -47,11 +71,23 @@ struct DrmPropIds {
     uint32_t plane_crtc_y = 0;
     uint32_t plane_crtc_w = 0;
     uint32_t plane_crtc_h = 0;
+    // Plane (色彩属性，可选)
+    uint32_t plane_color_range = 0;
+    uint64_t color_range_limited_val = 0;
+    uint64_t color_range_full_val = 0;
+    bool has_color_range_limited = false;
+    bool has_color_range_full = false;
+
+    uint32_t plane_color_encoding = 0;
+    uint64_t color_enc_bt601_val = 0;
+    uint64_t color_enc_bt709_val = 0;
+    bool has_color_enc_bt601 = false;
+    bool has_color_enc_bt709 = false;
 };
 
 /**
- * 第 1 关（M1）核心显示模块：封装 libdrm Atomic KMS 与异步 PageFlip。
- * 遵循 RAII 原则管理 fd、Property Blob 与帧缓冲资源。
+ * M1/M2 核心显示模块：封装 libdrm Atomic KMS、TEST_ONLY 校验、
+ * 源/目标矩形拆分、COLOR_RANGE/ENCODING 配置、NV12 Dumb 与 DMA-BUF 导入。
  */
 class DrmCompositor {
 public:
@@ -61,23 +97,25 @@ public:
     DrmCompositor(const DrmCompositor&) = delete;
     DrmCompositor& operator=(const DrmCompositor&) = delete;
 
-    // 1. 打开设备、开启 Client Cap、发现 Connector/CRTC/Plane 并缓存 Property ID
     bool init();
 
-    // 2. 创建/销毁 XRGB8888 Dumb Buffer（第 1 关滚动彩条验证用）
     bool createDumbBuffer(uint32_t width, uint32_t height, DumbBuffer& out_buf);
+    bool createNv12DumbBuffer(uint32_t width, uint32_t height, DumbBuffer& out_buf);
     void destroyDumbBuffer(DumbBuffer& buf);
 
-    // 3. 首帧全量 Modeset（DRM_MODE_ATOMIC_ALLOW_MODESET）
+    // M1 兼容重载（源/目标均取屏幕模式全尺寸）
     bool commitModeset(uint32_t fb_id);
+    // M2 完整接口：拆分源矩形/目标矩形、显式色彩属性，提交前先执行 TEST_ONLY 校验
+    bool commitModeset(uint32_t fb_id, const Rect& src, const Rect& dst,
+                       ColorRange range, ColorEncoding enc);
 
-    // 4. 后续帧增量异步 PageFlip（NONBLOCK | PAGE_FLIP_EVENT）
     bool commitPageFlip(uint32_t fb_id, void* user_data);
-
-    // 5. 当 poll(fd()) 可读时调用 drmHandleEvent 触发 page_flip_handler
     bool handleEvent(drmEventContext& evctx);
 
-    // 预留给第 2 关（M2）：DMA-BUF 一次性预绑定与释放
+    // 退出前解绑显示层，确保正在扫描的缓冲彻底脱离硬件后再销毁
+    bool disablePlane();
+
+    // M2：将连续单平面 NV12 DMA-BUF 预绑定为 DRM Framebuffer（gem_handle + fb_id）
     bool importDmabuf(VideoFrame& frame);
     void releaseDmabuf(VideoFrame& frame);
 
@@ -86,11 +124,17 @@ public:
     int fd() const { return fd_; }
     uint32_t width() const { return mode_.hdisplay; }
     uint32_t height() const { return mode_.vdisplay; }
+    uint32_t refreshHz() const { return mode_.vrefresh; }
+    uint32_t connectorId() const { return conn_id_; }
+    uint32_t crtcId() const { return crtc_id_; }
+    uint32_t planeId() const { return plane_id_; }
 
 private:
     bool findPropertyId(uint32_t obj_id, uint32_t obj_type, const char* name,
                         uint32_t& out_id) const;
     bool getPlaneType(uint32_t plane_id, uint64_t& out_type) const;
+    bool planeSupportsFormat(const drmModePlane* plane, uint32_t fourcc) const;
+    void probeColorProperties();
 
     DrmConfig cfg_;
     int fd_ = -1;

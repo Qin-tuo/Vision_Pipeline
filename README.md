@@ -1,13 +1,13 @@
 # vision_pipeline
 
-面向 RK3576（Purple Pi OH2）的 C++17 模块化多摄零拷贝视觉管线骨架。目标是以 DMA-BUF 为核心，逐步打通：
+面向 RK3576（Purple Pi OH2）的 C++17 模块化多摄零拷贝视觉管线（阶段 1–2：M1–M6）。
 
-- **第 1 关（M1）**：DRM Atomic KMS 底座 + Dumb Buffer 双缓冲 `60 fps` 无撕裂翻页
-- **第 2 关（M2）**：`V4l2Camera`（`MPLANE` + `EXPBUF`）+ `--mode copy` / `--mode zerocopy` 量化对比
-- **第 3 关（M3）**：`DrmCompositor` 双 Plane（`NV12` 视频层 + `ARGB8888` OSD 层）
-- **第 4 关（M4）**：`FrameSyncer` 多摄时间滑窗同步（`ApproximateTime` + 超时降级）
-- **第 5 关（M5）**：`RgaProcessor` 预处理/拼接 + `RknnEngine` 双核 NPU 异步线程池
-- **第 6 关（M6）**：`MppEncoder` 硬编码 + `IEthTransport` 以太网图传与长时烤机验收
+- **M1（✅）**：DRM Atomic KMS 底座 + Dumb Buffer 双缓冲 `60 fps` 无撕裂翻页 + 故障注入加固
+- **M2（✅）**：`V4l2Camera`（连续 `1080p NV12` + `EXPBUF` + 代次安全归还）+ `--mode copy` vs `--mode zerocopy` 公平对比
+- **M3（待）**：`DrmCompositor` 双 Plane（`NV12` 视频层 + `ARGB8888` 透明 OSD 层）
+- **M4（待）**：`FrameSyncer` 三路时间滑窗同步（`max_skew_ms >= 22ms` + 断流降级）
+- **M5（待）**：`RgaProcessor` + `RknnEngine` 零拷贝模型识别（先 `AUTO` 再测双核）
+- **M6（待）**：带框 `MppEncoder` 硬编 + `MediaMTX`（RTSP/WebRTC）+ Eth 传图 + 2h 烤机
 
 ## 目录结构
 
@@ -15,18 +15,19 @@
 vision_pipeline/
 ├── CMakeLists.txt
 ├── include/
-│   ├── core/      # VideoFrame、FrameSet/InferResult/EncodedPacket、LeakyQueue、Metrics
-│   ├── source/    # IFrameSource 抽象接口与 V4l2Camera（M2）
+│   ├── core/      # VideoFrame（代次+时间戳）、RecycleQueue、FrameSet、LeakyQueue、Metrics
+│   ├── capture/   # IFrameSource 抽象接口与 V4l2Camera（M2）
 │   ├── sync/      # FrameSyncer 多摄滑窗同步器（M4）
-│   ├── display/   # DrmCompositor（M1 核心实现）
+│   ├── display/   # DrmCompositor（Atomic + TEST_ONLY + COLOR_RANGE + DMA-BUF）
 │   ├── accel/     # 预留 RGA / RKNN / MPP（M5-M6）
 │   └── net/       # IEthTransport 与统一帧头协议（M6）
 └── src/
     ├── main.cpp
+    ├── capture/v4l2_camera.cpp
     └── display/drm_compositor.cpp
 ```
 
-## 板端构建与运行
+## 板端构建与实测命令
 
 ```bash
 cmake -B build
@@ -34,12 +35,22 @@ cmake --build build -j4
 
 # 裸 DRM 模式设置前需先停桌面释放 DRM Master（调试完 start gdm3 恢复）
 sudo systemctl stop gdm3
-sudo ./build/vision_app
-sudo systemctl start gdm3
+
+# M1: DRM Atomic 双缓冲 60fps 彩条
+sudo ./build/vision_app --mode m1 --width 1920 --height 1080 --duration 5
+
+# M2: 同配置 1080p NV12 公平对照（copy vs zerocopy）
+sudo ./build/vision_app --mode copy     --v4l2-dev /dev/video33 --cam-width 1920 --cam-height 1080 --width 1920 --height 1080 --duration 10
+sudo ./build/vision_app --mode zerocopy --v4l2-dev /dev/video33 --cam-width 1920 --cam-height 1080 --width 1920 --height 1080 --duration 10
+
+# M2: 传感器层零拷贝 180° 倒装旋转 / 镜像（退出自动恢复 0,0）
+sudo ./build/vision_app --mode zerocopy --rotate 180 --duration 10
+sudo ./build/vision_app --mode zerocopy --flip h --duration 10       # none|h|v|hv
+sudo ./build/vision_app --mode zerocopy --sensor-subdev /dev/v4l-subdev5 --rotate 180 --flip h --duration 10
 ```
 
-## RK3576 OH2 实测基线参数
+## RK3576 旋转/镜像硬件约束说明
 
-- 摄像头：`J25` -> `/dev/video33`（`rkisp_mainpath`，`platform:rkisp-vir0`，`NV12`）
-- 3A 与 IQ：`rkaiq_3A_server` + `/etc/iqfiles/imx415_CMK-OT2022-PX1_IR0147-50IRC-8M-F20.json`
-- 显示端：`/dev/dri/card0`（`rockchip`），`Connector 180`（`HDMI-A-1`），`CRTC 72`，`Plane 56`（Primary，`1024x600@60Hz`），`84`/`140`/`157` 支持 `NV12`
+- **DRM VOP2**：线性（非 AFBC）NV12 在 Cluster 平面上会拒绝 `DRM_MODE_REFLECT_X`（`-EINVAL`），Esmart 平面仅支持 `rotate-0` 与 `reflect-y`，无法在显示端直接做线性 NV12 的 `180°` 或水平镜像。
+- **ISP_V39**：RK3576 使用的 `ISP_V39`（`0xa0`）不支持 `RKISP_CMD_SET_MIRROR_FLIP`。
+- **IMX415 Sensor Subdev**：原生支持 `V4L2_CID_HFLIP` / `V4L2_CID_VFLIP`，在 `STREAMON` 时写入寄存器，实现全链路零拷贝 `180°` 与 `h/v/hv` 翻转（`90°/270°` 需在 M5 通过 RGA 2D 硬件完成）。

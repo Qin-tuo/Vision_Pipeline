@@ -1,6 +1,7 @@
 #include "display/drm_compositor.hpp"
 
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
@@ -71,19 +72,70 @@ bool DrmCompositor::getPlaneType(uint32_t plane_id, uint64_t& out_type) const {
     return found;
 }
 
+bool DrmCompositor::planeSupportsFormat(const drmModePlane* plane, uint32_t fourcc) const {
+    if (fourcc == 0) {
+        return true;
+    }
+    for (uint32_t i = 0; i < plane->count_formats; ++i) {
+        if (plane->formats[i] == fourcc) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void DrmCompositor::probeColorProperties() {
+    drmModeObjectPropertiesPtr props =
+        drmModeObjectGetProperties(fd_, plane_id_, DRM_MODE_OBJECT_PLANE);
+    if (!props) {
+        return;
+    }
+
+    for (uint32_t i = 0; i < props->count_props; ++i) {
+        drmModePropertyPtr prop = drmModeGetProperty(fd_, props->props[i]);
+        if (!prop) {
+            continue;
+        }
+        if (std::strcmp(prop->name, "COLOR_RANGE") == 0) {
+            props_.plane_color_range = prop->prop_id;
+            for (int e = 0; e < prop->count_enums; ++e) {
+                const char* ename = prop->enums[e].name;
+                if (std::strstr(ename, "limited") != nullptr) {
+                    props_.color_range_limited_val = prop->enums[e].value;
+                    props_.has_color_range_limited = true;
+                } else if (std::strstr(ename, "full") != nullptr) {
+                    props_.color_range_full_val = prop->enums[e].value;
+                    props_.has_color_range_full = true;
+                }
+            }
+        } else if (std::strcmp(prop->name, "COLOR_ENCODING") == 0) {
+            props_.plane_color_encoding = prop->prop_id;
+            for (int e = 0; e < prop->count_enums; ++e) {
+                const char* ename = prop->enums[e].name;
+                if (std::strstr(ename, "BT.601") != nullptr) {
+                    props_.color_enc_bt601_val = prop->enums[e].value;
+                    props_.has_color_enc_bt601 = true;
+                } else if (std::strstr(ename, "BT.709") != nullptr) {
+                    props_.color_enc_bt709_val = prop->enums[e].value;
+                    props_.has_color_enc_bt709 = true;
+                }
+            }
+        }
+        drmModeFreeProperty(prop);
+    }
+
+    drmModeFreeObjectProperties(props);
+}
+
 bool DrmCompositor::init() {
     cleanup();
 
-    // Step 1: 打开 DRM 设备节点（O_CLOEXEC 防止 fd 意外继承到子进程）
     fd_ = open(cfg_.device.c_str(), O_RDWR | O_CLOEXEC);
     if (fd_ < 0) {
         std::cerr << "[DRM] open " << cfg_.device << " failed: " << std::strerror(errno) << "\n";
         return false;
     }
 
-    // 必须按顺序开启两项能力：
-    //   UNIVERSAL_PLANES: 暴露 Primary/Cursor Plane（不开启时只能看到 Overlay）
-    //   ATOMIC: 启用原子提交 API（同时要求内核驱动支持 Atomic KMS）
     if (drmSetClientCap(fd_, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) != 0) {
         std::cerr << "[DRM] drmSetClientCap(UNIVERSAL_PLANES) failed: "
                   << std::strerror(errno) << "\n";
@@ -97,7 +149,6 @@ bool DrmCompositor::init() {
         return false;
     }
 
-    // Step 2: 枚举资源，挑选 Connector、Mode、Encoder 与 CRTC
     drmModeResPtr res = drmModeGetResources(fd_);
     if (!res) {
         std::cerr << "[DRM] drmModeGetResources failed: " << std::strerror(errno) << "\n";
@@ -127,30 +178,37 @@ bool DrmCompositor::init() {
         return false;
     }
 
-    // 模式选择优先级：精确匹配配置宽高 > preferred 模式 > modes[0]
-    bool mode_found = false;
+    // 模式选择：优先匹配宽高且刷新率最接近 refresh_hz；找不到回退 preferred / modes[0]
+    int best_idx = -1;
+    int best_hz_diff = 100000;
     for (int i = 0; i < conn->count_modes; ++i) {
-        if (conn->modes[i].hdisplay == cfg_.width && conn->modes[i].vdisplay == cfg_.height) {
-            mode_ = conn->modes[i];
-            mode_found = true;
-            break;
-        }
-    }
-    if (!mode_found) {
-        for (int i = 0; i < conn->count_modes; ++i) {
-            if (conn->modes[i].type & DRM_MODE_TYPE_PREFERRED) {
-                mode_ = conn->modes[i];
-                mode_found = true;
-                break;
+        const auto& m = conn->modes[i];
+        if (m.hdisplay == cfg_.width && m.vdisplay == cfg_.height) {
+            int diff = std::abs(static_cast<int>(m.vrefresh) - static_cast<int>(cfg_.refresh_hz));
+            if (best_idx < 0 || diff < best_hz_diff) {
+                best_idx = i;
+                best_hz_diff = diff;
             }
         }
     }
-    if (!mode_found) {
-        mode_ = conn->modes[0];
+    if (best_idx >= 0) {
+        mode_ = conn->modes[best_idx];
+    } else {
+        std::cerr << "[DRM] Requested mode " << cfg_.width << "x" << cfg_.height
+                  << " not listed, falling back to preferred mode\n";
+        bool found_pref = false;
+        for (int i = 0; i < conn->count_modes; ++i) {
+            if (conn->modes[i].type & DRM_MODE_TYPE_PREFERRED) {
+                mode_ = conn->modes[i];
+                found_pref = true;
+                break;
+            }
+        }
+        if (!found_pref) {
+            mode_ = conn->modes[0];
+        }
     }
 
-    // 优先沿用 Connector 当前绑定的 Encoder->CRTC；停掉桌面后若 crtc_id 为 0，
-    // 则遍历 Connector 支持的所有 Encoder，按 possible_crtcs 位掩码挑首个可用 CRTC。
     if (conn->encoder_id != 0) {
         drmModeEncoderPtr enc = drmModeGetEncoder(fd_, conn->encoder_id);
         if (enc) {
@@ -192,7 +250,6 @@ bool DrmCompositor::init() {
         return false;
     }
 
-    // Step 3: 查找绑定到 crtc_index_ 的目标 Plane（默认 Primary Plane）
     drmModePlaneResPtr plane_res = drmModeGetPlaneResources(fd_);
     if (!plane_res) {
         std::cerr << "[DRM] drmModeGetPlaneResources failed: " << std::strerror(errno) << "\n";
@@ -206,7 +263,8 @@ bool DrmCompositor::init() {
             continue;
         }
         bool crtc_ok = (p->possible_crtcs & (1u << crtc_index_)) != 0;
-        if (crtc_ok) {
+        bool fmt_ok = planeSupportsFormat(p, cfg_.required_format);
+        if (crtc_ok && fmt_ok) {
             if (cfg_.plane_id != 0) {
                 if (p->plane_id == cfg_.plane_id) {
                     plane_id_ = p->plane_id;
@@ -231,7 +289,6 @@ bool DrmCompositor::init() {
         return false;
     }
 
-    // Step 4: 把显示模式打包为内核 Blob，并一次性缓存全部 Atomic Property ID
     if (drmModeCreatePropertyBlob(fd_, &mode_, sizeof(mode_), &mode_blob_id_) != 0) {
         std::cerr << "[DRM] drmModeCreatePropertyBlob failed: " << std::strerror(errno) << "\n";
         cleanup();
@@ -259,20 +316,23 @@ bool DrmCompositor::init() {
         return false;
     }
 
+    probeColorProperties();
+
     std::cout << "[DRM] Initialized: dev=" << cfg_.device
               << " conn=" << conn_id_
               << " crtc=" << crtc_id_ << "(idx=" << crtc_index_ << ")"
               << " plane=" << plane_id_
               << " mode=" << mode_.hdisplay << "x" << mode_.vdisplay
               << "@" << mode_.vrefresh << "Hz"
-              << " blob=" << mode_blob_id_ << "\n";
+              << " blob=" << mode_blob_id_
+              << " color_range_prop=" << props_.plane_color_range
+              << " color_enc_prop=" << props_.plane_color_encoding << "\n";
     return true;
 }
 
 bool DrmCompositor::createDumbBuffer(uint32_t width, uint32_t height, DumbBuffer& out_buf) {
     out_buf = DumbBuffer{};
 
-    // 1. 申请 Dumb Buffer（内核按驱动硬件对齐要求回填 pitch 和 size）
     struct drm_mode_create_dumb creq{};
     creq.width = width;
     creq.height = height;
@@ -282,21 +342,19 @@ bool DrmCompositor::createDumbBuffer(uint32_t width, uint32_t height, DumbBuffer
         return false;
     }
 
-    // 2. 把 GEM handle 注册为 DRM Framebuffer 对象（XRGB8888）
     uint32_t handles[4] = { creq.handle, 0, 0, 0 };
     uint32_t pitches[4] = { creq.pitch, 0, 0, 0 };
     uint32_t offsets[4] = { 0, 0, 0, 0 };
     uint32_t fb_id = 0;
     if (drmModeAddFB2(fd_, width, height, DRM_FORMAT_XRGB8888,
                       handles, pitches, offsets, &fb_id, 0) != 0) {
-        std::cerr << "[DRM] drmModeAddFB2 failed: " << std::strerror(errno) << "\n";
+        std::cerr << "[DRM] drmModeAddFB2(XRGB8888) failed: " << std::strerror(errno) << "\n";
         struct drm_mode_destroy_dumb dreq{};
         dreq.handle = creq.handle;
         drmIoctl(fd_, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
         return false;
     }
 
-    // 3. 准备并执行 mmap，供 CPU 绘制第 1 关移动竖条测试画面
     struct drm_mode_map_dumb mreq{};
     mreq.handle = creq.handle;
     if (drmIoctl(fd_, DRM_IOCTL_MODE_MAP_DUMB, &mreq) != 0) {
@@ -321,6 +379,7 @@ bool DrmCompositor::createDumbBuffer(uint32_t width, uint32_t height, DumbBuffer
     out_buf.width = width;
     out_buf.height = height;
     out_buf.pitch = creq.pitch;
+    out_buf.fourcc = DRM_FORMAT_XRGB8888;
     out_buf.size = creq.size;
     out_buf.handle = creq.handle;
     out_buf.fb_id = fb_id;
@@ -329,8 +388,73 @@ bool DrmCompositor::createDumbBuffer(uint32_t width, uint32_t height, DumbBuffer
     return true;
 }
 
+bool DrmCompositor::createNv12DumbBuffer(uint32_t width, uint32_t height, DumbBuffer& out_buf) {
+    out_buf = DumbBuffer{};
+    if ((height % 2) != 0) {
+        std::cerr << "[DRM] NV12 height must be even, got " << height << "\n";
+        return false;
+    }
+
+    // 连续 NV12：以 bpp=8、height*3/2 申请一块线性缓冲存放 Y 与交错 UV 平面
+    struct drm_mode_create_dumb creq{};
+    creq.width = width;
+    creq.height = height * 3 / 2;
+    creq.bpp = 8;
+    if (drmIoctl(fd_, DRM_IOCTL_MODE_CREATE_DUMB, &creq) != 0) {
+        std::cerr << "[DRM] CREATE_DUMB(NV12) failed: " << std::strerror(errno) << "\n";
+        return false;
+    }
+
+    uint32_t handles[4] = { creq.handle, creq.handle, 0, 0 };
+    uint32_t pitches[4] = { creq.pitch, creq.pitch, 0, 0 };
+    uint32_t offsets[4] = { 0, creq.pitch * height, 0, 0 };
+    uint32_t fb_id = 0;
+    if (drmModeAddFB2(fd_, width, height, DRM_FORMAT_NV12,
+                      handles, pitches, offsets, &fb_id, 0) != 0) {
+        std::cerr << "[DRM] drmModeAddFB2(NV12 dumb) failed: " << std::strerror(errno) << "\n";
+        struct drm_mode_destroy_dumb dreq{};
+        dreq.handle = creq.handle;
+        drmIoctl(fd_, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+        return false;
+    }
+
+    struct drm_mode_map_dumb mreq{};
+    mreq.handle = creq.handle;
+    if (drmIoctl(fd_, DRM_IOCTL_MODE_MAP_DUMB, &mreq) != 0) {
+        std::cerr << "[DRM] MAP_DUMB(NV12) failed: " << std::strerror(errno) << "\n";
+        drmModeRmFB(fd_, fb_id);
+        struct drm_mode_destroy_dumb dreq{};
+        dreq.handle = creq.handle;
+        drmIoctl(fd_, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+        return false;
+    }
+
+    void* map = mmap(nullptr, creq.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, mreq.offset);
+    if (map == MAP_FAILED) {
+        std::cerr << "[DRM] mmap NV12 dumb buffer failed: " << std::strerror(errno) << "\n";
+        drmModeRmFB(fd_, fb_id);
+        struct drm_mode_destroy_dumb dreq{};
+        dreq.handle = creq.handle;
+        drmIoctl(fd_, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+        return false;
+    }
+
+    out_buf.width = width;
+    out_buf.height = height;
+    out_buf.pitch = creq.pitch;
+    out_buf.fourcc = DRM_FORMAT_NV12;
+    out_buf.size = creq.size;
+    out_buf.handle = creq.handle;
+    out_buf.fb_id = fb_id;
+    out_buf.map = static_cast<uint8_t*>(map);
+    // 初始化为中性黑帧（Y=0, UV=128）
+    std::memset(out_buf.map, 0, static_cast<size_t>(creq.pitch) * height);
+    std::memset(out_buf.map + static_cast<size_t>(creq.pitch) * height,
+                128, static_cast<size_t>(creq.pitch) * (height / 2));
+    return true;
+}
+
 void DrmCompositor::destroyDumbBuffer(DumbBuffer& buf) {
-    // 严格逆序释放：先解绑 FB，再解除 mmap，最后销毁内核 Dumb 对象
     if (buf.fb_id != 0 && fd_ >= 0) {
         drmModeRmFB(fd_, buf.fb_id);
     }
@@ -346,6 +470,12 @@ void DrmCompositor::destroyDumbBuffer(DumbBuffer& buf) {
 }
 
 bool DrmCompositor::commitModeset(uint32_t fb_id) {
+    Rect full{0, 0, mode_.hdisplay, mode_.vdisplay};
+    return commitModeset(fb_id, full, full, ColorRange::kAuto, ColorEncoding::kDefault);
+}
+
+bool DrmCompositor::commitModeset(uint32_t fb_id, const Rect& src, const Rect& dst,
+                                  ColorRange range, ColorEncoding enc) {
     drmModeAtomicReqPtr req = drmModeAtomicAlloc();
     if (!req) {
         std::cerr << "[DRM] drmModeAtomicAlloc failed\n";
@@ -353,24 +483,48 @@ bool DrmCompositor::commitModeset(uint32_t fb_id) {
     }
 
     int rc = 0;
-    // 连接器与 CRTC 全量绑定 + 激活
     rc |= drmModeAtomicAddProperty(req, conn_id_, props_.conn_crtc_id, crtc_id_);
     rc |= drmModeAtomicAddProperty(req, crtc_id_, props_.crtc_active, 1);
     rc |= drmModeAtomicAddProperty(req, crtc_id_, props_.crtc_mode_id, mode_blob_id_);
 
-    // Plane 全量配置：注意 SRC_* 是 16.16 定点数，必须左移 16 位；CRTC_* 是普通整数
     rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_fb_id, fb_id);
     rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_crtc_id, crtc_id_);
-    rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_src_x, 0);
-    rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_src_y, 0);
+    rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_src_x,
+                                   static_cast<uint64_t>(src.x) << 16);
+    rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_src_y,
+                                   static_cast<uint64_t>(src.y) << 16);
     rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_src_w,
-                                   static_cast<uint64_t>(mode_.hdisplay) << 16);
+                                   static_cast<uint64_t>(src.w) << 16);
     rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_src_h,
-                                   static_cast<uint64_t>(mode_.vdisplay) << 16);
-    rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_crtc_x, 0);
-    rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_crtc_y, 0);
-    rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_crtc_w, mode_.hdisplay);
-    rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_crtc_h, mode_.vdisplay);
+                                   static_cast<uint64_t>(src.h) << 16);
+    rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_crtc_x, dst.x);
+    rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_crtc_y, dst.y);
+    rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_crtc_w, dst.w);
+    rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_crtc_h, dst.h);
+
+    if (props_.plane_color_range != 0) {
+        if (range == ColorRange::kFull && props_.has_color_range_full) {
+            rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_color_range,
+                                           props_.color_range_full_val);
+            std::cout << "[DRM] Setting COLOR_RANGE=full(" << props_.color_range_full_val << ")\n";
+        } else if (range == ColorRange::kLimited && props_.has_color_range_limited) {
+            rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_color_range,
+                                           props_.color_range_limited_val);
+            std::cout << "[DRM] Setting COLOR_RANGE=limited(" << props_.color_range_limited_val << ")\n";
+        }
+    }
+
+    if (props_.plane_color_encoding != 0) {
+        if (enc == ColorEncoding::kBt601 && props_.has_color_enc_bt601) {
+            rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_color_encoding,
+                                           props_.color_enc_bt601_val);
+            std::cout << "[DRM] Setting COLOR_ENCODING=BT.601(" << props_.color_enc_bt601_val << ")\n";
+        } else if (enc == ColorEncoding::kBt709 && props_.has_color_enc_bt709) {
+            rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_color_encoding,
+                                           props_.color_enc_bt709_val);
+            std::cout << "[DRM] Setting COLOR_ENCODING=BT.709(" << props_.color_enc_bt709_val << ")\n";
+        }
+    }
 
     if (rc < 0) {
         std::cerr << "[DRM] drmModeAtomicAddProperty failed during modeset\n";
@@ -378,7 +532,16 @@ bool DrmCompositor::commitModeset(uint32_t fb_id) {
         return false;
     }
 
-    // 首帧同步点亮屏幕：允许执行耗时较长的模式设置与时钟锁定
+    // 先执行 TEST_ONLY 校验缩放倍率、格式、颜色属性与带宽约束，不扰动硬件
+    int test_ret = drmModeAtomicCommit(
+        fd_, req, DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+    if (test_ret != 0) {
+        std::cerr << "[DRM] Atomic TEST_ONLY failed: " << std::strerror(-test_ret)
+                  << " (" << test_ret << ")\n";
+        drmModeAtomicFree(req);
+        return false;
+    }
+
     int ret = drmModeAtomicCommit(fd_, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
     drmModeAtomicFree(req);
     if (ret != 0) {
@@ -396,15 +559,12 @@ bool DrmCompositor::commitPageFlip(uint32_t fb_id, void* user_data) {
         return false;
     }
 
-    // 热路径增量更新：只改 FB_ID，其余属性保持上一次提交状态
     if (drmModeAtomicAddProperty(req, plane_id_, props_.plane_fb_id, fb_id) < 0) {
         std::cerr << "[DRM] drmModeAtomicAddProperty(FB_ID) failed\n";
         drmModeAtomicFree(req);
         return false;
     }
 
-    // NONBLOCK: 写入影子寄存器后立刻返回
-    // PAGE_FLIP_EVENT: 硬件在下个 VSync 切换完成后向 fd_ 写入完成事件
     uint32_t flags = DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT;
     int ret = drmModeAtomicCommit(fd_, req, flags, user_data);
     drmModeAtomicFree(req);
@@ -420,15 +580,73 @@ bool DrmCompositor::handleEvent(drmEventContext& evctx) {
     return drmHandleEvent(fd_, &evctx) == 0;
 }
 
+bool DrmCompositor::disablePlane() {
+    if (fd_ < 0 || plane_id_ == 0) {
+        return true;
+    }
+    drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+    if (!req) {
+        return false;
+    }
+    int rc = 0;
+    rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_fb_id, 0);
+    rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_crtc_id, 0);
+    if (rc < 0) {
+        drmModeAtomicFree(req);
+        return false;
+    }
+    int ret = drmModeAtomicCommit(fd_, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+    drmModeAtomicFree(req);
+    return ret == 0;
+}
+
 bool DrmCompositor::importDmabuf(VideoFrame& frame) {
-    // TODO(M2): drmPrimeFDToHandle -> drmModeAddFB2(DRM_FORMAT_NV12)（使用 frame.stride）
-    (void)frame;
-    return false;
+    if (fd_ < 0 || frame.dmabuf_fd < 0) {
+        std::cerr << "[DRM] importDmabuf invalid fd\n";
+        return false;
+    }
+    if ((frame.height % 2) != 0) {
+        std::cerr << "[DRM] importDmabuf NV12 height must be even\n";
+        return false;
+    }
+
+    uint32_t handle = 0;
+    if (drmPrimeFDToHandle(fd_, frame.dmabuf_fd, &handle) != 0) {
+        std::cerr << "[DRM] drmPrimeFDToHandle failed: " << std::strerror(errno) << "\n";
+        return false;
+    }
+
+    // 连续单平面 NV12：Y 与 UV 共享同一个 GEM handle，以 offsets[1] 区分 UV 起点
+    uint32_t handles[4] = { handle, handle, 0, 0 };
+    uint32_t pitches[4] = { frame.stride, frame.stride, 0, 0 };
+    uint32_t offsets[4] = { frame.data_offset, frame.data_offset + frame.stride * frame.height, 0, 0 };
+
+    uint32_t fb_id = 0;
+    if (drmModeAddFB2(fd_, frame.width, frame.height, DRM_FORMAT_NV12,
+                      handles, pitches, offsets, &fb_id, 0) != 0) {
+        std::cerr << "[DRM] drmModeAddFB2(NV12 dmabuf) failed: " << std::strerror(errno) << "\n";
+        struct drm_gem_close gc{};
+        gc.handle = handle;
+        drmIoctl(fd_, DRM_IOCTL_GEM_CLOSE, &gc);
+        return false;
+    }
+
+    frame.gem_handle = handle;
+    frame.fb_id = fb_id;
+    return true;
 }
 
 void DrmCompositor::releaseDmabuf(VideoFrame& frame) {
-    // TODO(M2): drmModeRmFB -> DRM_IOCTL_GEM_CLOSE
-    (void)frame;
+    if (frame.fb_id != 0 && fd_ >= 0) {
+        drmModeRmFB(fd_, frame.fb_id);
+        frame.fb_id = 0;
+    }
+    if (frame.gem_handle != 0 && fd_ >= 0) {
+        struct drm_gem_close gc{};
+        gc.handle = frame.gem_handle;
+        drmIoctl(fd_, DRM_IOCTL_GEM_CLOSE, &gc);
+        frame.gem_handle = 0;
+    }
 }
 
 void DrmCompositor::cleanup() {

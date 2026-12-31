@@ -9,6 +9,11 @@
 #include <string>
 #include <time.h>
 
+#include <drm_fourcc.h>
+#include <linux/videodev2.h>
+
+#include "capture/v4l2_camera.hpp"
+#include "core/metrics.hpp"
 #include "display/drm_compositor.hpp"
 
 namespace {
@@ -50,14 +55,40 @@ bool parseU64Arg(const char* text, uint64_t& out) {
     return true;
 }
 
+struct AppOptions {
+    std::string mode = "m1";
+    std::string drm_dev = "/dev/dri/card0";
+    std::string v4l2_dev = "/dev/video33";
+    uint32_t disp_w = 1920;
+    uint32_t disp_h = 1080;
+    uint32_t cam_w = 1920;
+    uint32_t cam_h = 1080;
+    uint32_t buffers = 6;
+    uint64_t duration_sec = 0;
+    vp::ColorRange color_range = vp::ColorRange::kAuto;
+    vp::ColorEncoding color_encoding = vp::ColorEncoding::kDefault;
+    uint32_t rotate_deg = 0;
+    std::string flip_mode = "none";
+    std::string sensor_subdev;
+};
+
 void printUsage(const char* prog) {
     std::cerr << "Usage: " << prog << " [options]\n"
-              << "  --mode <m1>        Run mode (only 'm1' is implemented right now)\n"
-              << "  --device <path>    DRM device path (default: /dev/dri/card0)\n"
-              << "  --width <px>       Requested display width (default: 1920)\n"
-              << "  --height <px>      Requested display height (default: 1080)\n"
-              << "  --duration <sec>   Run duration in seconds, 0=infinite (default: 0)\n"
-              << "  --help             Show this help message\n";
+              << "  --mode <m1|copy|zerocopy>        Run mode (default: m1)\n"
+              << "  --device <path>                  DRM device (default: /dev/dri/card0)\n"
+              << "  --v4l2-dev <path>                V4L2 device (default: /dev/video33)\n"
+              << "  --width <px>                     Display width (default: 1920)\n"
+              << "  --height <px>                    Display height (default: 1080)\n"
+              << "  --cam-width <px>                 Camera width (default: 1920)\n"
+              << "  --cam-height <px>                Camera height (default: 1080)\n"
+              << "  --buffers <n>                    V4L2 buffer count (default: 6)\n"
+              << "  --color-range <auto|full|limited> DRM COLOR_RANGE (default: auto)\n"
+              << "  --color-encoding <default|bt601|bt709> DRM COLOR_ENCODING (default: default)\n"
+              << "  --rotate <0|180>                 Sensor rotation (90/270 requires RGA in M5)\n"
+              << "  --flip <none|h|v|hv>             Sensor mirror/flip (XOR combined with --rotate)\n"
+              << "  --sensor-subdev <path>           Override sensor subdev path (default: auto)\n"
+              << "  --duration <sec>                 Run duration in seconds, 0=infinite\n"
+              << "  --help                           Show this help message\n";
 }
 
 uint32_t bgColorForRow(uint32_t y, uint32_t height) {
@@ -66,7 +97,6 @@ uint32_t bgColorForRow(uint32_t y, uint32_t height) {
     return (0xFFu << 24) | (14u << 16) | (bg_g << 8) | bg_b;
 }
 
-// 初始化时绘制一次整屏渐变背景
 void fillBackground(vp::DumbBuffer& buf) {
     for (uint32_t y = 0; y < buf.height; ++y) {
         auto* row = reinterpret_cast<uint32_t*>(buf.map + static_cast<size_t>(y) * buf.pitch);
@@ -77,7 +107,6 @@ void fillBackground(vp::DumbBuffer& buf) {
     }
 }
 
-// 局部更新竖条区域（擦除旧竖条 + 画新竖条），避免 CPU 每帧重绘 4K 整屏 33MB
 void drawBarRegion(vp::DumbBuffer& buf, uint32_t start_x, uint32_t bar_w, bool is_bar) {
     for (uint32_t y = 0; y < buf.height; ++y) {
         auto* row = reinterpret_cast<uint32_t*>(buf.map + static_cast<size_t>(y) * buf.pitch);
@@ -88,23 +117,46 @@ void drawBarRegion(vp::DumbBuffer& buf, uint32_t start_x, uint32_t bar_w, bool i
     }
 }
 
-struct FlipState {
+// copy 模式：严格按源 stride 与目标 pitch 逐行复制连续 NV12（Y height 行 + UV height/2 行）
+void copyNv12Frame(const vp::VideoFrame& src, vp::DumbBuffer& dst) {
+    const uint8_t* src_base = static_cast<const uint8_t*>(src.mmap_ptr) + src.data_offset;
+    uint8_t* dst_base = dst.map;
+    const size_t row_bytes = src.width;
+
+    // Y plane
+    for (uint32_t y = 0; y < src.height; ++y) {
+        std::memcpy(dst_base + static_cast<size_t>(y) * dst.pitch,
+                    src_base + static_cast<size_t>(y) * src.stride,
+                    row_bytes);
+    }
+    // UV interleaved plane
+    const uint8_t* src_uv = src_base + static_cast<size_t>(src.stride) * src.height;
+    uint8_t* dst_uv = dst_base + static_cast<size_t>(dst.pitch) * dst.height;
+    for (uint32_t y = 0; y < src.height / 2; ++y) {
+        std::memcpy(dst_uv + static_cast<size_t>(y) * dst.pitch,
+                    src_uv + static_cast<size_t>(y) * src.stride,
+                    row_bytes);
+    }
+}
+
+// ============================ M1 模式 ============================
+
+struct M1FlipState {
     bool pending = false;
     uint64_t total_flips = 0;
     uint64_t window_flips = 0;
 };
 
-void onPageFlip(int /*fd*/, unsigned int /*frame*/, unsigned int /*sec*/,
-                unsigned int /*usec*/, void* user_data) {
-    auto* state = static_cast<FlipState*>(user_data);
+void onM1PageFlip(int /*fd*/, unsigned int /*frame*/, unsigned int /*sec*/,
+                  unsigned int /*usec*/, void* user_data) {
+    auto* state = static_cast<M1FlipState*>(user_data);
     state->pending = false;
     ++state->total_flips;
     ++state->window_flips;
 }
 
-// 基于 CLOCK_MONOTONIC 绝对截止时间等待一次 PageFlip 完成事件，避免 EINTR/假唤醒重置超时
-bool waitForPageFlip(vp::DrmCompositor& display, drmEventContext& evctx,
-                     FlipState& state, uint64_t timeout_ms, bool allow_sig_stop) {
+bool waitM1Flip(vp::DrmCompositor& display, drmEventContext& evctx,
+                M1FlipState& state, uint64_t timeout_ms, bool allow_sig_stop) {
     struct pollfd pfd{};
     pfd.fd = display.fd();
     pfd.events = POLLIN;
@@ -116,9 +168,7 @@ bool waitForPageFlip(vp::DrmCompositor& display, drmEventContext& evctx,
             std::cerr << "[M1] timeout waiting for page flip event\n";
             return false;
         }
-
-        uint64_t rem_ns = deadline_ns - now_ns;
-        int wait_ms = static_cast<int>((rem_ns + 999999ULL) / 1000000ULL);
+        int wait_ms = static_cast<int>(((deadline_ns - now_ns) + 999999ULL) / 1000000ULL);
         int pr = poll(&pfd, 1, wait_ms);
         if (pr < 0) {
             if (errno == EINTR) {
@@ -150,80 +200,17 @@ bool waitForPageFlip(vp::DrmCompositor& display, drmEventContext& evctx,
     return true;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-    std::string mode = "m1";
-    std::string device = "/dev/dri/card0";
-    uint64_t duration_sec = 0;  // 0 表示持续运行直到收到 Ctrl+C
-    uint64_t req_width = 1920;
-    uint64_t req_height = 1080;
-
-    for (int i = 1; i < argc; ++i) {
-        const char* arg = argv[i];
-        if (std::strcmp(arg, "--help") == 0 || std::strcmp(arg, "-h") == 0) {
-            printUsage(argv[0]);
-            return 0;
-        } else if (std::strcmp(arg, "--mode") == 0) {
-            if (i + 1 >= argc) {
-                std::cerr << "[CLI] Missing value for --mode\n";
-                printUsage(argv[0]);
-                return 2;
-            }
-            mode = argv[++i];
-        } else if (std::strcmp(arg, "--device") == 0) {
-            if (i + 1 >= argc) {
-                std::cerr << "[CLI] Missing value for --device\n";
-                printUsage(argv[0]);
-                return 2;
-            }
-            device = argv[++i];
-        } else if (std::strcmp(arg, "--duration") == 0) {
-            if (i + 1 >= argc || !parseU64Arg(argv[++i], duration_sec)) {
-                std::cerr << "[CLI] Invalid value for --duration\n";
-                printUsage(argv[0]);
-                return 2;
-            }
-        } else if (std::strcmp(arg, "--width") == 0) {
-            if (i + 1 >= argc || !parseU64Arg(argv[++i], req_width) ||
-                req_width == 0 || req_width > std::numeric_limits<uint32_t>::max()) {
-                std::cerr << "[CLI] Invalid value for --width\n";
-                printUsage(argv[0]);
-                return 2;
-            }
-        } else if (std::strcmp(arg, "--height") == 0) {
-            if (i + 1 >= argc || !parseU64Arg(argv[++i], req_height) ||
-                req_height == 0 || req_height > std::numeric_limits<uint32_t>::max()) {
-                std::cerr << "[CLI] Invalid value for --height\n";
-                printUsage(argv[0]);
-                return 2;
-            }
-        } else {
-            std::cerr << "[CLI] Unknown option: " << arg << "\n";
-            printUsage(argv[0]);
-            return 2;
-        }
-    }
-
-    if (mode != "m1") {
-        std::cerr << "[CLI] Unsupported or unimplemented mode: '" << mode
-                  << "' (currently implemented: m1)\n";
-        printUsage(argv[0]);
-        return 2;
-    }
-
-    installSignalHandlers();
-
+int runM1(const AppOptions& opts) {
     vp::DrmConfig drm_cfg;
-    drm_cfg.device = device;
-    drm_cfg.width = static_cast<uint32_t>(req_width);
-    drm_cfg.height = static_cast<uint32_t>(req_height);
+    drm_cfg.device = opts.drm_dev;
+    drm_cfg.width = opts.disp_w;
+    drm_cfg.height = opts.disp_h;
 
-    std::cout << "[M1] Starting mode=" << mode
+    std::cout << "[M1] Starting mode=" << opts.mode
               << " dev=" << drm_cfg.device
               << " req_mode=" << drm_cfg.width << "x" << drm_cfg.height
               << " fmt=XRGB8888"
-              << " duration=" << duration_sec << "s\n";
+              << " duration=" << opts.duration_sec << "s\n";
 
     vp::DrmCompositor display(drm_cfg);
     if (!display.init()) {
@@ -248,13 +235,12 @@ int main(int argc, char** argv) {
     constexpr uint32_t kBarWidth = 64;
     fillBackground(bufs[0]);
     fillBackground(bufs[1]);
-
     uint32_t last_bar_x[2] = { 0, 0 };
     bool has_bar[2] = { false, false };
-
     int front = 0;
     int back = 1;
     uint32_t bar_x = 0;
+
     drawBarRegion(bufs[front], bar_x, kBarWidth, true);
     last_bar_x[front] = bar_x;
     has_bar[front] = true;
@@ -267,24 +253,23 @@ int main(int argc, char** argv) {
 
     drmEventContext evctx{};
     evctx.version = DRM_EVENT_CONTEXT_VERSION;
-    evctx.page_flip_handler = onPageFlip;
+    evctx.page_flip_handler = onM1PageFlip;
 
-    FlipState state;
+    M1FlipState state;
     bool had_error = false;
     const uint64_t start_ns = monotonicNowNs();
     uint64_t last_report_ns = start_ns;
 
     std::cout << "[M1] Running Atomic double-buffer PageFlip"
-              << (duration_sec ? (" for " + std::to_string(duration_sec) + "s") : " (Ctrl+C to exit)")
+              << (opts.duration_sec ? (" for " + std::to_string(opts.duration_sec) + "s")
+                                    : " (Ctrl+C to exit)")
               << "...\n";
 
     while (!g_stop && !had_error) {
-        if (duration_sec > 0 &&
-            (monotonicNowNs() - start_ns) >= duration_sec * 1000000000ULL) {
+        if (opts.duration_sec > 0 &&
+            (monotonicNowNs() - start_ns) >= opts.duration_sec * 1000000000ULL) {
             break;
         }
-
-        // 1. 局部更新后台缓冲（前台缓冲此刻正被 VOP2 扫描）
         if (has_bar[back]) {
             drawBarRegion(bufs[back], last_bar_x[back], kBarWidth, false);
         }
@@ -293,25 +278,20 @@ int main(int argc, char** argv) {
         last_bar_x[back] = bar_x;
         has_bar[back] = true;
 
-        // 2. 异步提交翻页请求（只切换 Plane 的 FB_ID，0 像素搬运）
         state.pending = true;
         if (!display.commitPageFlip(bufs[back].fb_id, &state)) {
             state.pending = false;
             had_error = true;
             break;
         }
-
-        // 3. 使用绝对截止时间等待 VSync 翻页完成事件
-        if (!waitForPageFlip(display, evctx, state, 1000, /*allow_sig_stop=*/true)) {
+        if (!waitM1Flip(display, evctx, state, 1000, /*allow_sig_stop=*/true)) {
             had_error = true;
             break;
         }
-
-        // 4. 仅在本次翻页确认完成时交换前后台缓冲角色
         if (!state.pending) {
             std::swap(front, back);
         } else {
-            break;  // 因用户停止信号提前跳出等待，留给退出排空步骤处理
+            break;
         }
 
         uint64_t now_ns = monotonicNowNs();
@@ -325,15 +305,15 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 正常退出时排空在途翻页事件（500ms 绝对截止时间），避免提前销毁硬件仍在扫描的 FB
     if (!had_error && state.pending) {
-        if (!waitForPageFlip(display, evctx, state, 500, /*allow_sig_stop=*/false)) {
+        if (!waitM1Flip(display, evctx, state, 500, /*allow_sig_stop=*/false)) {
             had_error = true;
         } else if (!state.pending) {
             std::swap(front, back);
         }
     }
 
+    display.disablePlane();
     display.destroyDumbBuffer(bufs[0]);
     display.destroyDumbBuffer(bufs[1]);
 
@@ -341,7 +321,463 @@ int main(int argc, char** argv) {
         std::cerr << "[M1] Exiting with error, total_flips=" << state.total_flips << "\n";
         return 1;
     }
-
     std::cout << "[M1] Exiting cleanly, total_flips=" << state.total_flips << "\n";
     return 0;
+}
+
+// ==================== M2 模式（copy / zerocopy 公平对照） ====================
+
+struct CamPipelineState {
+    bool zerocopy = false;
+    bool flip_pending = false;
+    bool modeset_done = false;
+    uint64_t pending_dq_ns = 0;
+    uint64_t last_presented_seq = 0;
+    bool has_presented_seq = false;
+    uint64_t pending_seq = 0;
+
+    // zerocopy 模式：持有正在扫描与等待切换的 VideoFramePtr，释放即自动投递归还令牌
+    vp::VideoFramePtr on_screen_frame;
+    vp::VideoFramePtr pending_frame;
+
+    // copy 模式：双 NV12 Dumb Buffer 轮转
+    int front_dumb = 0;
+    int back_dumb = 1;
+
+    vp::Metrics* metrics = nullptr;
+};
+
+void onCamPageFlip(int /*fd*/, unsigned int /*frame*/, unsigned int /*sec*/,
+                   unsigned int /*usec*/, void* user_data) {
+    auto* st = static_cast<CamPipelineState*>(user_data);
+    uint64_t now_ns = monotonicNowNs();
+    uint64_t lat_us = (now_ns >= st->pending_dq_ns) ? (now_ns - st->pending_dq_ns) / 1000ULL : 0;
+    bool is_unique = (!st->has_presented_seq) || (st->pending_seq != st->last_presented_seq);
+    st->has_presented_seq = true;
+    st->last_presented_seq = st->pending_seq;
+
+    if (st->zerocopy) {
+        // 关键：VSync 已切走，用 pending 覆盖 on_screen，旧帧 shared_ptr 自动析构投递归还令牌
+        st->on_screen_frame = std::move(st->pending_frame);
+    } else {
+        std::swap(st->front_dumb, st->back_dumb);
+    }
+    st->flip_pending = false;
+    st->metrics->onFlipComplete(lat_us, is_unique);
+}
+
+int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
+    const char* tag = zerocopy ? "M2-ZEROCOPY" : "M2-COPY";
+
+    vp::V4l2Camera::Config cam_cfg;
+    cam_cfg.cam_id = 0;
+    cam_cfg.stream_id = 0;
+    cam_cfg.device = opts.v4l2_dev;
+    cam_cfg.width = opts.cam_w;
+    cam_cfg.height = opts.cam_h;
+    cam_cfg.fourcc = V4L2_PIX_FMT_NV12;
+    cam_cfg.buffer_count = opts.buffers;
+    cam_cfg.export_dmabuf = zerocopy;
+    cam_cfg.mmap_buffers = !zerocopy;
+    bool hflip = (opts.rotate_deg == 180);
+    bool vflip = (opts.rotate_deg == 180);
+    if (opts.flip_mode == "h" || opts.flip_mode == "hv") {
+        hflip = !hflip;
+    }
+    if (opts.flip_mode == "v" || opts.flip_mode == "hv") {
+        vflip = !vflip;
+    }
+    cam_cfg.sensor_subdev = opts.sensor_subdev;
+    cam_cfg.hflip = hflip;
+    cam_cfg.vflip = vflip;
+    cam_cfg.transform_requested = (opts.rotate_deg != 0 || opts.flip_mode != "none" ||
+                                   !opts.sensor_subdev.empty());
+
+    vp::V4l2Camera camera(cam_cfg);
+    if (!camera.init()) {
+        return 1;
+    }
+
+    // auto 模式根据 V4L2 驱动回报的量化范围显式对齐 DRM COLOR_RANGE
+    vp::ColorRange eff_range = opts.color_range;
+    if (eff_range == vp::ColorRange::kAuto) {
+        if (camera.quantization() == V4L2_QUANTIZATION_FULL_RANGE) {
+            eff_range = vp::ColorRange::kFull;
+        } else if (camera.quantization() == V4L2_QUANTIZATION_LIM_RANGE) {
+            eff_range = vp::ColorRange::kLimited;
+        }
+    }
+
+    vp::DrmConfig drm_cfg;
+    drm_cfg.device = opts.drm_dev;
+    drm_cfg.width = opts.disp_w;
+    drm_cfg.height = opts.disp_h;
+    drm_cfg.refresh_hz = 60;
+    drm_cfg.required_format = DRM_FORMAT_NV12;
+    drm_cfg.color_range = eff_range;
+    drm_cfg.color_encoding = opts.color_encoding;
+
+    std::cout << "[" << tag << "] Starting v4l2=" << opts.v4l2_dev
+              << " cam=" << camera.width() << "x" << camera.height()
+              << " stride=" << camera.stride()
+              << " drm=" << opts.drm_dev
+              << " req_disp=" << opts.disp_w << "x" << opts.disp_h
+              << " bufs=" << opts.buffers
+              << " rotate=" << opts.rotate_deg
+              << " flip=" << opts.flip_mode
+              << " duration=" << opts.duration_sec << "s\n";
+
+    vp::DrmCompositor display(drm_cfg);
+    if (!display.init()) {
+        std::cerr << "Tip: run with sudo and stop desktop first (sudo systemctl stop gdm3).\n";
+        return 1;
+    }
+
+    // 启动期一次性预绑定缓冲
+    vp::DumbBuffer dumb_bufs[2];
+    if (zerocopy) {
+        for (auto& slot : camera.slots()) {
+            if (!display.importDmabuf(slot)) {
+                for (auto& s : camera.slots()) {
+                    display.releaseDmabuf(s);
+                }
+                return 1;
+            }
+        }
+        std::cout << "[" << tag << "] Pre-bound " << camera.slots().size()
+                  << " NV12 DMA-BUF slots to DRM fb_id\n";
+    } else {
+        if (!display.createNv12DumbBuffer(camera.width(), camera.height(), dumb_bufs[0]) ||
+            !display.createNv12DumbBuffer(camera.width(), camera.height(), dumb_bufs[1])) {
+            display.destroyDumbBuffer(dumb_bufs[0]);
+            display.destroyDumbBuffer(dumb_bufs[1]);
+            return 1;
+        }
+        std::cout << "[" << tag << "] Created 2 NV12 Dumb Buffers: "
+                  << dumb_bufs[0].width << "x" << dumb_bufs[0].height
+                  << " pitch=" << dumb_bufs[0].pitch
+                  << " fb_ids=[" << dumb_bufs[0].fb_id << ", " << dumb_bufs[1].fb_id << "]\n";
+    }
+
+    if (!camera.start()) {
+        if (zerocopy) {
+            for (auto& s : camera.slots()) {
+                display.releaseDmabuf(s);
+            }
+        } else {
+            display.destroyDumbBuffer(dumb_bufs[0]);
+            display.destroyDumbBuffer(dumb_bufs[1]);
+        }
+        return 1;
+    }
+
+    vp::Rect src_rect{0, 0, camera.width(), camera.height()};
+    vp::Rect dst_rect{0, 0, display.width(), display.height()};
+
+    drmEventContext evctx{};
+    evctx.version = DRM_EVENT_CONTEXT_VERSION;
+    evctx.page_flip_handler = onCamPageFlip;
+
+    vp::Metrics metrics;
+    CamPipelineState st;
+    st.zerocopy = zerocopy;
+    st.metrics = &metrics;
+
+    const uint64_t start_ns = monotonicNowNs();
+    metrics.start(start_ns);
+
+    struct pollfd pfds[2]{};
+    pfds[0].fd = camera.fd();
+    pfds[0].events = POLLIN;
+    pfds[1].fd = display.fd();
+    pfds[1].events = POLLIN;
+
+    bool had_error = false;
+    while (!g_stop && !had_error) {
+        uint64_t now_ns = monotonicNowNs();
+        if (opts.duration_sec > 0 && (now_ns - start_ns) >= opts.duration_sec * 1000000000ULL) {
+            break;
+        }
+
+        // 先回收已由 VSync 释放的旧帧，避免采集队列饥饿
+        camera.reclaimReturnedBuffers();
+
+        int wait_ms = 200;
+        if (opts.duration_sec > 0) {
+            uint64_t end_ns = start_ns + opts.duration_sec * 1000000000ULL;
+            if (now_ns < end_ns) {
+                uint64_t rem_ms = ((end_ns - now_ns) + 999999ULL) / 1000000ULL;
+                if (rem_ms < static_cast<uint64_t>(wait_ms)) {
+                    wait_ms = static_cast<int>(rem_ms);
+                }
+            }
+        }
+
+        int pr = poll(pfds, 2, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            std::cerr << "[" << tag << "] poll error: " << std::strerror(errno) << "\n";
+            had_error = true;
+            break;
+        }
+
+        // 1. 优先处理 DRM 翻页完成事件（尽早归还旧帧并清空 flip_pending）
+        if (pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            std::cerr << "[" << tag << "] DRM fd abnormal revents=0x"
+                      << std::hex << pfds[1].revents << std::dec << "\n";
+            had_error = true;
+            break;
+        }
+        if (pfds[1].revents & POLLIN) {
+            if (!display.handleEvent(evctx)) {
+                std::cerr << "[" << tag << "] handleEvent failed\n";
+                had_error = true;
+                break;
+            }
+        }
+
+        // 2. 处理摄像头新帧
+        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            std::cerr << "[" << tag << "] V4L2 fd abnormal revents=0x"
+                      << std::hex << pfds[0].revents << std::dec << "\n";
+            had_error = true;
+            break;
+        }
+        if (pfds[0].revents & POLLIN) {
+            vp::VideoFramePtr frame = camera.dequeue();
+            if (frame) {
+                metrics.onCapture(frame->sequence, camera.inFlight());
+
+                if (st.flip_pending) {
+                    // 上一笔异步翻页尚未完成，丢弃当前帧（离开作用域自动投递归还令牌）
+                    metrics.onDropBusy();
+                } else {
+                    uint32_t fb_id = 0;
+                    if (zerocopy) {
+                        fb_id = frame->fb_id;
+                    } else {
+                        uint64_t t0 = monotonicNowNs();
+                        int target = st.modeset_done ? st.back_dumb : st.front_dumb;
+                        copyNv12Frame(*frame, dumb_bufs[target]);
+                        metrics.onCopyDone((monotonicNowNs() - t0) / 1000ULL);
+                        fb_id = dumb_bufs[target].fb_id;
+                    }
+
+                    if (!st.modeset_done) {
+                        if (!display.commitModeset(fb_id, src_rect, dst_rect,
+                                                   eff_range, opts.color_encoding)) {
+                            had_error = true;
+                            break;
+                        }
+                        st.modeset_done = true;
+                        st.has_presented_seq = true;
+                        st.last_presented_seq = frame->sequence;
+                        uint64_t dq_mono_ns = frame->dq_mono_ns;
+                        if (zerocopy) {
+                            st.on_screen_frame = std::move(frame);
+                        }
+                        uint64_t lat_us = (monotonicNowNs() - dq_mono_ns) / 1000ULL;
+                        metrics.onFlipComplete(lat_us, true);
+                    } else {
+                        st.flip_pending = true;
+                        st.pending_dq_ns = frame->dq_mono_ns;
+                        st.pending_seq = frame->sequence;
+                        if (zerocopy) {
+                            st.pending_frame = std::move(frame);
+                        }
+                        if (!display.commitPageFlip(fb_id, &st)) {
+                            st.flip_pending = false;
+                            st.pending_frame.reset();
+                            had_error = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        camera.reclaimReturnedBuffers();
+        metrics.maybeReportWindow(monotonicNowNs(), tag);
+    }
+
+    // 退出排空：若仍有在途异步翻页，最多等待 500ms（绝对截止时间）
+    if (!had_error && st.flip_pending) {
+        const uint64_t deadline_ns = monotonicNowNs() + 500000000ULL;
+        struct pollfd drm_pfd{display.fd(), POLLIN, 0};
+        while (st.flip_pending) {
+            uint64_t now_ns = monotonicNowNs();
+            if (now_ns >= deadline_ns) {
+                std::cerr << "[" << tag << "] Drain timeout waiting for final page flip\n";
+                had_error = true;
+                break;
+            }
+            int wait_ms = static_cast<int>(((deadline_ns - now_ns) + 999999ULL) / 1000000ULL);
+            int pr = poll(&drm_pfd, 1, wait_ms);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                had_error = true;
+                break;
+            }
+            if (pr == 0 || (drm_pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                had_error = true;
+                break;
+            }
+            if ((drm_pfd.revents & POLLIN) && !display.handleEvent(evctx)) {
+                had_error = true;
+                break;
+            }
+        }
+    }
+
+    metrics.printSummary(monotonicNowNs(), tag);
+
+    // 严格逆序释放：先解绑显示层 -> 释放帧引用 -> 停流 -> 移除 FB/GEM/Dumb -> 清理队列与 fd
+    display.disablePlane();
+    st.pending_frame.reset();
+    st.on_screen_frame.reset();
+    camera.stop();
+
+    if (zerocopy) {
+        for (auto& slot : camera.slots()) {
+            display.releaseDmabuf(slot);
+        }
+    } else {
+        display.destroyDumbBuffer(dumb_bufs[0]);
+        display.destroyDumbBuffer(dumb_bufs[1]);
+    }
+    camera.cleanup();
+    display.cleanup();
+
+    if (had_error) {
+        std::cerr << "[" << tag << "] Exiting with error\n";
+        return 1;
+    }
+    std::cout << "[" << tag << "] Exiting cleanly\n";
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    AppOptions opts;
+    for (int i = 1; i < argc; ++i) {
+        const char* arg = argv[i];
+        uint64_t num = 0;
+        if (std::strcmp(arg, "--help") == 0 || std::strcmp(arg, "-h") == 0) {
+            printUsage(argv[0]);
+            return 0;
+        } else if (std::strcmp(arg, "--mode") == 0 && i + 1 < argc) {
+            opts.mode = argv[++i];
+        } else if (std::strcmp(arg, "--device") == 0 && i + 1 < argc) {
+            opts.drm_dev = argv[++i];
+        } else if (std::strcmp(arg, "--v4l2-dev") == 0 && i + 1 < argc) {
+            opts.v4l2_dev = argv[++i];
+        } else if (std::strcmp(arg, "--width") == 0 && i + 1 < argc &&
+                   parseU64Arg(argv[++i], num) && num > 0 &&
+                   num <= std::numeric_limits<uint32_t>::max()) {
+            opts.disp_w = static_cast<uint32_t>(num);
+        } else if (std::strcmp(arg, "--height") == 0 && i + 1 < argc &&
+                   parseU64Arg(argv[++i], num) && num > 0 &&
+                   num <= std::numeric_limits<uint32_t>::max()) {
+            opts.disp_h = static_cast<uint32_t>(num);
+        } else if (std::strcmp(arg, "--cam-width") == 0 && i + 1 < argc &&
+                   parseU64Arg(argv[++i], num) && num > 0 &&
+                   num <= std::numeric_limits<uint32_t>::max()) {
+            opts.cam_w = static_cast<uint32_t>(num);
+        } else if (std::strcmp(arg, "--cam-height") == 0 && i + 1 < argc &&
+                   parseU64Arg(argv[++i], num) && num > 0 &&
+                   num <= std::numeric_limits<uint32_t>::max()) {
+            opts.cam_h = static_cast<uint32_t>(num);
+        } else if (std::strcmp(arg, "--buffers") == 0 && i + 1 < argc &&
+                   parseU64Arg(argv[++i], num) && num >= 3 && num <= 32) {
+            opts.buffers = static_cast<uint32_t>(num);
+        } else if (std::strcmp(arg, "--duration") == 0 && i + 1 < argc &&
+                   parseU64Arg(argv[++i], opts.duration_sec)) {
+            // ok
+        } else if (std::strcmp(arg, "--color-range") == 0 && i + 1 < argc) {
+            std::string v = argv[++i];
+            if (v == "auto") opts.color_range = vp::ColorRange::kAuto;
+            else if (v == "full") opts.color_range = vp::ColorRange::kFull;
+            else if (v == "limited") opts.color_range = vp::ColorRange::kLimited;
+            else {
+                std::cerr << "[CLI] Invalid --color-range: " << v << "\n";
+                printUsage(argv[0]);
+                return 2;
+            }
+        } else if (std::strcmp(arg, "--color-encoding") == 0 && i + 1 < argc) {
+            std::string v = argv[++i];
+            if (v == "default") opts.color_encoding = vp::ColorEncoding::kDefault;
+            else if (v == "bt601") opts.color_encoding = vp::ColorEncoding::kBt601;
+            else if (v == "bt709") opts.color_encoding = vp::ColorEncoding::kBt709;
+            else {
+                std::cerr << "[CLI] Invalid --color-encoding: " << v << "\n";
+                printUsage(argv[0]);
+                return 2;
+            }
+        } else if (std::strcmp(arg, "--rotate") == 0 && i + 1 < argc) {
+            const char* v = argv[++i];
+            if (!parseU64Arg(v, num)) {
+                std::cerr << "[CLI] Invalid --rotate: " << v << "\n";
+                printUsage(argv[0]);
+                return 2;
+            }
+            if (num == 0 || num == 180) {
+                opts.rotate_deg = static_cast<uint32_t>(num);
+            } else if (num == 90 || num == 270) {
+                std::cerr << "[CLI] --rotate 90/270 requires RK3576 RGA 2D hardware rotation "
+                          << "(planned in M5); currently supported: 0, 180\n";
+                printUsage(argv[0]);
+                return 2;
+            } else {
+                std::cerr << "[CLI] Invalid --rotate: " << v << " (supported: 0, 180)\n";
+                printUsage(argv[0]);
+                return 2;
+            }
+        } else if (std::strcmp(arg, "--flip") == 0 && i + 1 < argc) {
+            std::string v = argv[++i];
+            if (v == "none" || v == "h" || v == "v" || v == "hv") {
+                opts.flip_mode = v;
+            } else {
+                std::cerr << "[CLI] Invalid --flip: " << v << " (supported: none, h, v, hv)\n";
+                printUsage(argv[0]);
+                return 2;
+            }
+        } else if (std::strcmp(arg, "--sensor-subdev") == 0 && i + 1 < argc) {
+            std::string v = argv[++i];
+            if (v.empty()) {
+                std::cerr << "[CLI] --sensor-subdev requires a non-empty path\n";
+                printUsage(argv[0]);
+                return 2;
+            }
+            opts.sensor_subdev = v;
+        } else {
+            std::cerr << "[CLI] Unknown or invalid option: " << arg << "\n";
+            printUsage(argv[0]);
+            return 2;
+        }
+    }
+
+    if (opts.mode == "m1" &&
+        (opts.rotate_deg != 0 || opts.flip_mode != "none" || !opts.sensor_subdev.empty())) {
+        std::cerr << "[CLI] --rotate/--flip/--sensor-subdev require camera mode "
+                  << "(--mode copy or zerocopy)\n";
+        printUsage(argv[0]);
+        return 2;
+    }
+
+    installSignalHandlers();
+
+    if (opts.mode == "m1") {
+        return runM1(opts);
+    } else if (opts.mode == "copy") {
+        return runCameraPipeline(opts, /*zerocopy=*/false);
+    } else if (opts.mode == "zerocopy") {
+        return runCameraPipeline(opts, /*zerocopy=*/true);
+    }
+
+    std::cerr << "[CLI] Unsupported mode: '" << opts.mode << "'\n";
+    printUsage(argv[0]);
+    return 2;
 }
