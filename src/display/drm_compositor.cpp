@@ -1,5 +1,6 @@
 #include "display/drm_compositor.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -124,6 +125,61 @@ void DrmCompositor::probeColorProperties() {
         drmModeFreeProperty(prop);
     }
 
+    drmModeFreeObjectProperties(props);
+}
+
+void DrmCompositor::probePlaneZposAndBlend() {
+    auto probe_zpos = [&](uint32_t pid, uint32_t& out_id, uint64_t& out_min, uint64_t& out_max) {
+        drmModeObjectPropertiesPtr props =
+            drmModeObjectGetProperties(fd_, pid, DRM_MODE_OBJECT_PLANE);
+        if (!props) return;
+        for (uint32_t i = 0; i < props->count_props; ++i) {
+            drmModePropertyPtr prop = drmModeGetProperty(fd_, props->props[i]);
+            if (!prop) continue;
+            if (std::strcmp(prop->name, "zpos") == 0 && (prop->flags & DRM_MODE_PROP_RANGE) &&
+                prop->count_values >= 2) {
+                out_id = prop->prop_id;
+                out_min = prop->values[0];
+                out_max = prop->values[1];
+            }
+            drmModeFreeProperty(prop);
+        }
+        drmModeFreeObjectProperties(props);
+    };
+
+    uint64_t dummy_max = 0;
+    probe_zpos(plane_id_, props_.plane_zpos, props_.plane_zpos_min, dummy_max);
+
+    if (overlay_plane_id_ == 0) {
+        return;
+    }
+
+    probe_zpos(overlay_plane_id_, props_.ovl_zpos, props_.ovl_zpos_min, props_.ovl_zpos_max);
+
+    drmModeObjectPropertiesPtr props =
+        drmModeObjectGetProperties(fd_, overlay_plane_id_, DRM_MODE_OBJECT_PLANE);
+    if (!props) {
+        return;
+    }
+    for (uint32_t i = 0; i < props->count_props; ++i) {
+        drmModePropertyPtr prop = drmModeGetProperty(fd_, props->props[i]);
+        if (!prop) continue;
+        if (std::strcmp(prop->name, "alpha") == 0 && (prop->flags & DRM_MODE_PROP_RANGE) &&
+            prop->count_values >= 2) {
+            props_.ovl_alpha = prop->prop_id;
+            props_.ovl_alpha_max = prop->values[1];
+        } else if (std::strcmp(prop->name, "pixel blend mode") == 0) {
+            props_.ovl_blend_mode = prop->prop_id;
+            for (int e = 0; e < prop->count_enums; ++e) {
+                if (std::strcmp(prop->enums[e].name, "Coverage") == 0) {
+                    props_.ovl_blend_coverage_val = prop->enums[e].value;
+                    props_.has_ovl_blend_coverage = true;
+                    break;
+                }
+            }
+        }
+        drmModeFreeProperty(prop);
+    }
     drmModeFreeObjectProperties(props);
 }
 
@@ -281,13 +337,49 @@ bool DrmCompositor::init() {
             break;
         }
     }
-    drmModeFreePlaneResources(plane_res);
-
     if (plane_id_ == 0) {
+        drmModeFreePlaneResources(plane_res);
         std::cerr << "[DRM] No compatible plane found for CRTC " << crtc_id_ << "\n";
         cleanup();
         return false;
     }
+
+    if (cfg_.enable_overlay) {
+        uint32_t ovl_fmt = (cfg_.overlay_format != 0) ? cfg_.overlay_format : DRM_FORMAT_ARGB8888;
+        for (uint32_t i = 0; i < plane_res->count_planes; ++i) {
+            drmModePlanePtr p = drmModeGetPlane(fd_, plane_res->planes[i]);
+            if (!p) {
+                continue;
+            }
+            bool not_primary = (p->plane_id != plane_id_);
+            bool crtc_ok = (p->possible_crtcs & (1u << crtc_index_)) != 0;
+            bool fmt_ok = planeSupportsFormat(p, ovl_fmt);
+            if (not_primary && crtc_ok && fmt_ok) {
+                if (cfg_.overlay_plane_id != 0) {
+                    if (p->plane_id == cfg_.overlay_plane_id) {
+                        overlay_plane_id_ = p->plane_id;
+                    }
+                } else {
+                    uint64_t type = 0;
+                    if (getPlaneType(p->plane_id, type) && type == DRM_PLANE_TYPE_OVERLAY) {
+                        overlay_plane_id_ = p->plane_id;
+                    }
+                }
+            }
+            drmModeFreePlane(p);
+            if (overlay_plane_id_ != 0) {
+                break;
+            }
+        }
+        if (overlay_plane_id_ == 0) {
+            drmModeFreePlaneResources(plane_res);
+            std::cerr << "[DRM] No compatible overlay plane found for ARGB8888 on CRTC "
+                      << crtc_id_ << "\n";
+            cleanup();
+            return false;
+        }
+    }
+    drmModeFreePlaneResources(plane_res);
 
     if (drmModeCreatePropertyBlob(fd_, &mode_, sizeof(mode_), &mode_blob_id_) != 0) {
         std::cerr << "[DRM] drmModeCreatePropertyBlob failed: " << std::strerror(errno) << "\n";
@@ -310,6 +402,19 @@ bool DrmCompositor::init() {
     ok &= findPropertyId(plane_id_, DRM_MODE_OBJECT_PLANE, "CRTC_W", props_.plane_crtc_w);
     ok &= findPropertyId(plane_id_, DRM_MODE_OBJECT_PLANE, "CRTC_H", props_.plane_crtc_h);
 
+    if (overlay_plane_id_ != 0) {
+        ok &= findPropertyId(overlay_plane_id_, DRM_MODE_OBJECT_PLANE, "FB_ID", props_.ovl_fb_id);
+        ok &= findPropertyId(overlay_plane_id_, DRM_MODE_OBJECT_PLANE, "CRTC_ID", props_.ovl_crtc_id);
+        ok &= findPropertyId(overlay_plane_id_, DRM_MODE_OBJECT_PLANE, "SRC_X", props_.ovl_src_x);
+        ok &= findPropertyId(overlay_plane_id_, DRM_MODE_OBJECT_PLANE, "SRC_Y", props_.ovl_src_y);
+        ok &= findPropertyId(overlay_plane_id_, DRM_MODE_OBJECT_PLANE, "SRC_W", props_.ovl_src_w);
+        ok &= findPropertyId(overlay_plane_id_, DRM_MODE_OBJECT_PLANE, "SRC_H", props_.ovl_src_h);
+        ok &= findPropertyId(overlay_plane_id_, DRM_MODE_OBJECT_PLANE, "CRTC_X", props_.ovl_crtc_x);
+        ok &= findPropertyId(overlay_plane_id_, DRM_MODE_OBJECT_PLANE, "CRTC_Y", props_.ovl_crtc_y);
+        ok &= findPropertyId(overlay_plane_id_, DRM_MODE_OBJECT_PLANE, "CRTC_W", props_.ovl_crtc_w);
+        ok &= findPropertyId(overlay_plane_id_, DRM_MODE_OBJECT_PLANE, "CRTC_H", props_.ovl_crtc_h);
+    }
+
     if (!ok) {
         std::cerr << "[DRM] Failed to resolve one or more required atomic property IDs\n";
         cleanup();
@@ -317,6 +422,7 @@ bool DrmCompositor::init() {
     }
 
     probeColorProperties();
+    probePlaneZposAndBlend();
 
     std::cout << "[DRM] Initialized: dev=" << cfg_.device
               << " conn=" << conn_id_
@@ -326,11 +432,20 @@ bool DrmCompositor::init() {
               << "@" << mode_.vrefresh << "Hz"
               << " blob=" << mode_blob_id_
               << " color_range_prop=" << props_.plane_color_range
-              << " color_enc_prop=" << props_.plane_color_encoding << "\n";
+              << " color_enc_prop=" << props_.plane_color_encoding;
+    if (overlay_plane_id_ != 0) {
+        std::cout << " overlay_plane=" << overlay_plane_id_
+                  << " ovl_zpos_prop=" << props_.ovl_zpos
+                  << " ovl_blend_coverage="
+                  << (props_.has_ovl_blend_coverage ? std::to_string(props_.ovl_blend_coverage_val)
+                                                    : "unsupported");
+    }
+    std::cout << "\n";
     return true;
 }
 
-bool DrmCompositor::createDumbBuffer(uint32_t width, uint32_t height, DumbBuffer& out_buf) {
+bool DrmCompositor::createRgbDumbBuffer(uint32_t width, uint32_t height, uint32_t fourcc,
+                                        bool clear_zero, DumbBuffer& out_buf) {
     out_buf = DumbBuffer{};
 
     struct drm_mode_create_dumb creq{};
@@ -346,9 +461,9 @@ bool DrmCompositor::createDumbBuffer(uint32_t width, uint32_t height, DumbBuffer
     uint32_t pitches[4] = { creq.pitch, 0, 0, 0 };
     uint32_t offsets[4] = { 0, 0, 0, 0 };
     uint32_t fb_id = 0;
-    if (drmModeAddFB2(fd_, width, height, DRM_FORMAT_XRGB8888,
+    if (drmModeAddFB2(fd_, width, height, fourcc,
                       handles, pitches, offsets, &fb_id, 0) != 0) {
-        std::cerr << "[DRM] drmModeAddFB2(XRGB8888) failed: " << std::strerror(errno) << "\n";
+        std::cerr << "[DRM] drmModeAddFB2(RGB) failed: " << std::strerror(errno) << "\n";
         struct drm_mode_destroy_dumb dreq{};
         dreq.handle = creq.handle;
         drmIoctl(fd_, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
@@ -379,13 +494,24 @@ bool DrmCompositor::createDumbBuffer(uint32_t width, uint32_t height, DumbBuffer
     out_buf.width = width;
     out_buf.height = height;
     out_buf.pitch = creq.pitch;
-    out_buf.fourcc = DRM_FORMAT_XRGB8888;
+    out_buf.fourcc = fourcc;
     out_buf.size = creq.size;
     out_buf.handle = creq.handle;
     out_buf.fb_id = fb_id;
     out_buf.map = static_cast<uint8_t*>(map);
-    std::memset(out_buf.map, 0, out_buf.size);
+    if (clear_zero) {
+        std::memset(out_buf.map, 0, out_buf.size);
+    }
     return true;
+}
+
+bool DrmCompositor::createDumbBuffer(uint32_t width, uint32_t height, DumbBuffer& out_buf) {
+    return createRgbDumbBuffer(width, height, DRM_FORMAT_XRGB8888, true, out_buf);
+}
+
+bool DrmCompositor::createArgbDumbBuffer(uint32_t width, uint32_t height, DumbBuffer& out_buf) {
+    // 0x00000000 在 ARGB8888 Coverage 模式下完全透明
+    return createRgbDumbBuffer(width, height, DRM_FORMAT_ARGB8888, true, out_buf);
 }
 
 bool DrmCompositor::createNv12DumbBuffer(uint32_t width, uint32_t height, DumbBuffer& out_buf) {
@@ -471,11 +597,19 @@ void DrmCompositor::destroyDumbBuffer(DumbBuffer& buf) {
 
 bool DrmCompositor::commitModeset(uint32_t fb_id) {
     Rect full{0, 0, mode_.hdisplay, mode_.vdisplay};
-    return commitModeset(fb_id, full, full, ColorRange::kAuto, ColorEncoding::kDefault);
+    return commitModeset(fb_id, full, full, ColorRange::kAuto, ColorEncoding::kDefault,
+                         0, nullptr, nullptr);
 }
 
 bool DrmCompositor::commitModeset(uint32_t fb_id, const Rect& src, const Rect& dst,
                                   ColorRange range, ColorEncoding enc) {
+    return commitModeset(fb_id, src, dst, range, enc, 0, nullptr, nullptr);
+}
+
+bool DrmCompositor::commitModeset(uint32_t fb_id, const Rect& src, const Rect& dst,
+                                  ColorRange range, ColorEncoding enc,
+                                  uint32_t overlay_fb_id, const Rect* ovl_src,
+                                  const Rect* ovl_dst) {
     drmModeAtomicReqPtr req = drmModeAtomicAlloc();
     if (!req) {
         std::cerr << "[DRM] drmModeAtomicAlloc failed\n";
@@ -526,6 +660,48 @@ bool DrmCompositor::commitModeset(uint32_t fb_id, const Rect& src, const Rect& d
         }
     }
 
+    if (overlay_plane_id_ != 0 && props_.plane_zpos != 0) {
+        rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_zpos, props_.plane_zpos_min);
+    }
+
+    if (overlay_plane_id_ != 0 && overlay_fb_id != 0) {
+        Rect full{0, 0, mode_.hdisplay, mode_.vdisplay};
+        const Rect& os = ovl_src ? *ovl_src : full;
+        const Rect& od = ovl_dst ? *ovl_dst : full;
+
+        rc |= drmModeAtomicAddProperty(req, overlay_plane_id_, props_.ovl_fb_id, overlay_fb_id);
+        rc |= drmModeAtomicAddProperty(req, overlay_plane_id_, props_.ovl_crtc_id, crtc_id_);
+        rc |= drmModeAtomicAddProperty(req, overlay_plane_id_, props_.ovl_src_x,
+                                       static_cast<uint64_t>(os.x) << 16);
+        rc |= drmModeAtomicAddProperty(req, overlay_plane_id_, props_.ovl_src_y,
+                                       static_cast<uint64_t>(os.y) << 16);
+        rc |= drmModeAtomicAddProperty(req, overlay_plane_id_, props_.ovl_src_w,
+                                       static_cast<uint64_t>(os.w) << 16);
+        rc |= drmModeAtomicAddProperty(req, overlay_plane_id_, props_.ovl_src_h,
+                                       static_cast<uint64_t>(os.h) << 16);
+        rc |= drmModeAtomicAddProperty(req, overlay_plane_id_, props_.ovl_crtc_x, od.x);
+        rc |= drmModeAtomicAddProperty(req, overlay_plane_id_, props_.ovl_crtc_y, od.y);
+        rc |= drmModeAtomicAddProperty(req, overlay_plane_id_, props_.ovl_crtc_w, od.w);
+        rc |= drmModeAtomicAddProperty(req, overlay_plane_id_, props_.ovl_crtc_h, od.h);
+
+        if (props_.ovl_zpos != 0) {
+            uint64_t target_z = std::min(props_.plane_zpos_min + 1, props_.ovl_zpos_max);
+            target_z = std::max(target_z, props_.ovl_zpos_min);
+            rc |= drmModeAtomicAddProperty(req, overlay_plane_id_, props_.ovl_zpos, target_z);
+        }
+        if (props_.ovl_alpha != 0) {
+            rc |= drmModeAtomicAddProperty(req, overlay_plane_id_, props_.ovl_alpha,
+                                           props_.ovl_alpha_max);
+        }
+        if (props_.ovl_blend_mode != 0 && props_.has_ovl_blend_coverage) {
+            rc |= drmModeAtomicAddProperty(req, overlay_plane_id_, props_.ovl_blend_mode,
+                                           props_.ovl_blend_coverage_val);
+            std::cout << "[DRM] Overlay plane=" << overlay_plane_id_
+                      << " zpos=" << std::min(props_.plane_zpos_min + 1, props_.ovl_zpos_max)
+                      << " blend=Coverage(" << props_.ovl_blend_coverage_val << ")\n";
+        }
+    }
+
     if (rc < 0) {
         std::cerr << "[DRM] drmModeAtomicAddProperty failed during modeset\n";
         drmModeAtomicFree(req);
@@ -553,13 +729,34 @@ bool DrmCompositor::commitModeset(uint32_t fb_id, const Rect& src, const Rect& d
 }
 
 bool DrmCompositor::commitPageFlip(uint32_t fb_id, void* user_data) {
+    return commitPageFlipPlanes(fb_id, 0, user_data);
+}
+
+bool DrmCompositor::commitPageFlipPlanes(uint32_t primary_fb_id, uint32_t overlay_fb_id,
+                                         void* user_data) {
+    if (primary_fb_id == 0 && overlay_fb_id == 0) {
+        return false;
+    }
+    if (overlay_fb_id != 0 && overlay_plane_id_ == 0) {
+        std::cerr << "[DRM] commitPageFlipPlanes: overlay plane not initialized\n";
+        return false;
+    }
+
     drmModeAtomicReqPtr req = drmModeAtomicAlloc();
     if (!req) {
         std::cerr << "[DRM] drmModeAtomicAlloc failed\n";
         return false;
     }
 
-    if (drmModeAtomicAddProperty(req, plane_id_, props_.plane_fb_id, fb_id) < 0) {
+    // 关键：某层 fb_id==0 时不写入该层属性，保持其在硬件中的当前扫描缓冲不变
+    int rc = 0;
+    if (primary_fb_id != 0) {
+        rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_fb_id, primary_fb_id);
+    }
+    if (overlay_fb_id != 0) {
+        rc |= drmModeAtomicAddProperty(req, overlay_plane_id_, props_.ovl_fb_id, overlay_fb_id);
+    }
+    if (rc < 0) {
         std::cerr << "[DRM] drmModeAtomicAddProperty(FB_ID) failed\n";
         drmModeAtomicFree(req);
         return false;
@@ -569,7 +766,7 @@ bool DrmCompositor::commitPageFlip(uint32_t fb_id, void* user_data) {
     int ret = drmModeAtomicCommit(fd_, req, flags, user_data);
     drmModeAtomicFree(req);
     if (ret != 0) {
-        std::cerr << "[DRM] commitPageFlip failed: " << std::strerror(-ret)
+        std::cerr << "[DRM] commitPageFlipPlanes failed: " << std::strerror(-ret)
                   << " (" << ret << ")\n";
         return false;
     }
@@ -591,6 +788,10 @@ bool DrmCompositor::disablePlane() {
     int rc = 0;
     rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_fb_id, 0);
     rc |= drmModeAtomicAddProperty(req, plane_id_, props_.plane_crtc_id, 0);
+    if (overlay_plane_id_ != 0) {
+        rc |= drmModeAtomicAddProperty(req, overlay_plane_id_, props_.ovl_fb_id, 0);
+        rc |= drmModeAtomicAddProperty(req, overlay_plane_id_, props_.ovl_crtc_id, 0);
+    }
     if (rc < 0) {
         drmModeAtomicFree(req);
         return false;
@@ -664,6 +865,7 @@ void DrmCompositor::cleanup() {
     crtc_id_ = 0;
     crtc_index_ = -1;
     plane_id_ = 0;
+    overlay_plane_id_ = 0;
     props_ = DrmPropIds{};
 }
 

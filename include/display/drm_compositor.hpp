@@ -39,6 +39,9 @@ struct DrmConfig {
     uint32_t required_format = 0;  // 0 表示不限制；M2 传 DRM_FORMAT_NV12
     ColorRange color_range = ColorRange::kAuto;
     ColorEncoding color_encoding = ColorEncoding::kDefault;
+    bool enable_overlay = false;   // M3：启用第二层硬件 Overlay Plane（ARGB8888 透明 OSD）
+    uint32_t overlay_plane_id = 0; // 0 表示自动选择兼容 CRTC 与 overlay_format 的 Overlay Plane
+    uint32_t overlay_format = 0;   // 0 默认 DRM_FORMAT_ARGB8888
 };
 
 /** Dumb Buffer 描述符（M1 XRGB8888 彩条 / M2 copy 模式 NV12 显示缓冲）。 */
@@ -83,6 +86,29 @@ struct DrmPropIds {
     uint64_t color_enc_bt709_val = 0;
     bool has_color_enc_bt601 = false;
     bool has_color_enc_bt709 = false;
+    // Primary zpos (可选，启用 Overlay 时钉在最低层)
+    uint32_t plane_zpos = 0;
+    uint64_t plane_zpos_min = 0;
+    // Overlay Plane (M3 必选)
+    uint32_t ovl_fb_id = 0;
+    uint32_t ovl_crtc_id = 0;
+    uint32_t ovl_src_x = 0;
+    uint32_t ovl_src_y = 0;
+    uint32_t ovl_src_w = 0;
+    uint32_t ovl_src_h = 0;
+    uint32_t ovl_crtc_x = 0;
+    uint32_t ovl_crtc_y = 0;
+    uint32_t ovl_crtc_w = 0;
+    uint32_t ovl_crtc_h = 0;
+    // Overlay Plane (可选混合与层级属性)
+    uint32_t ovl_zpos = 0;
+    uint64_t ovl_zpos_min = 0;
+    uint64_t ovl_zpos_max = 0;
+    uint32_t ovl_alpha = 0;
+    uint64_t ovl_alpha_max = 65535;
+    uint32_t ovl_blend_mode = 0;
+    uint64_t ovl_blend_coverage_val = 0;
+    bool has_ovl_blend_coverage = false;
 };
 
 /**
@@ -100,6 +126,7 @@ public:
     bool init();
 
     bool createDumbBuffer(uint32_t width, uint32_t height, DumbBuffer& out_buf);
+    bool createArgbDumbBuffer(uint32_t width, uint32_t height, DumbBuffer& out_buf);
     bool createNv12DumbBuffer(uint32_t width, uint32_t height, DumbBuffer& out_buf);
     void destroyDumbBuffer(DumbBuffer& buf);
 
@@ -108,8 +135,14 @@ public:
     // M2 完整接口：拆分源矩形/目标矩形、显式色彩属性，提交前先执行 TEST_ONLY 校验
     bool commitModeset(uint32_t fb_id, const Rect& src, const Rect& dst,
                        ColorRange range, ColorEncoding enc);
+    // M3 双 Plane 原子 modeset：同时配置 Primary 视频层与 Overlay OSD 层
+    bool commitModeset(uint32_t fb_id, const Rect& src, const Rect& dst,
+                       ColorRange range, ColorEncoding enc,
+                       uint32_t overlay_fb_id, const Rect* ovl_src, const Rect* ovl_dst);
 
     bool commitPageFlip(uint32_t fb_id, void* user_data);
+    // M3 双 Plane 异步翻页：任一 fb_id==0 表示保持该层当前状态不变
+    bool commitPageFlipPlanes(uint32_t primary_fb_id, uint32_t overlay_fb_id, void* user_data);
     bool handleEvent(drmEventContext& evctx);
 
     // 退出前解绑显示层，确保正在扫描的缓冲彻底脱离硬件后再销毁
@@ -128,13 +161,18 @@ public:
     uint32_t connectorId() const { return conn_id_; }
     uint32_t crtcId() const { return crtc_id_; }
     uint32_t planeId() const { return plane_id_; }
+    bool hasOverlay() const { return overlay_plane_id_ != 0; }
+    uint32_t overlayPlaneId() const { return overlay_plane_id_; }
 
 private:
+    bool createRgbDumbBuffer(uint32_t width, uint32_t height, uint32_t fourcc,
+                             bool clear_zero, DumbBuffer& out_buf);
     bool findPropertyId(uint32_t obj_id, uint32_t obj_type, const char* name,
                         uint32_t& out_id) const;
     bool getPlaneType(uint32_t plane_id, uint64_t& out_type) const;
     bool planeSupportsFormat(const drmModePlane* plane, uint32_t fourcc) const;
     void probeColorProperties();
+    void probePlaneZposAndBlend();
 
     DrmConfig cfg_;
     int fd_ = -1;
@@ -142,6 +180,7 @@ private:
     uint32_t crtc_id_ = 0;
     int crtc_index_ = -1;
     uint32_t plane_id_ = 0;
+    uint32_t overlay_plane_id_ = 0;
     uint32_t mode_blob_id_ = 0;
     drmModeModeInfo mode_{};
     DrmPropIds props_{};

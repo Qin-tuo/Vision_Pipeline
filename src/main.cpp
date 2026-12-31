@@ -1,4 +1,5 @@
 #include <cerrno>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -6,8 +7,11 @@
 #include <iostream>
 #include <limits>
 #include <poll.h>
+#include <sstream>
+#include <iomanip>
 #include <string>
 #include <time.h>
+#include <vector>
 
 #include <drm_fourcc.h>
 #include <linux/videodev2.h>
@@ -15,6 +19,7 @@
 #include "capture/v4l2_camera.hpp"
 #include "core/metrics.hpp"
 #include "display/drm_compositor.hpp"
+#include "display/osd_renderer.hpp"
 
 namespace {
 
@@ -70,6 +75,11 @@ struct AppOptions {
     uint32_t rotate_deg = 0;
     std::string flip_mode = "none";
     std::string sensor_subdev;
+    bool enable_osd = false;
+    bool osd_hz_set = false;
+    uint32_t osd_hz = 10;
+    bool osd_demo_box = true;
+    bool osd_demo_flag_set = false;
 };
 
 void printUsage(const char* prog) {
@@ -87,6 +97,9 @@ void printUsage(const char* prog) {
               << "  --rotate <0|180>                 Sensor rotation (90/270 requires RGA in M5)\n"
               << "  --flip <none|h|v|hv>             Sensor mirror/flip (XOR combined with --rotate)\n"
               << "  --sensor-subdev <path>           Override sensor subdev path (default: auto)\n"
+              << "  --osd                            Enable M3 dual-plane ARGB8888 hardware OSD\n"
+              << "  --osd-hz <1..60>                 OSD refresh rate in Hz (default: 10)\n"
+              << "  --no-osd-demo-box                Hide animated demo target box on OSD\n"
               << "  --duration <sec>                 Run duration in seconds, 0=infinite\n"
               << "  --help                           Show this help message\n";
 }
@@ -329,7 +342,10 @@ int runM1(const AppOptions& opts) {
 
 struct CamPipelineState {
     bool zerocopy = false;
+    bool enable_osd = false;
     bool flip_pending = false;
+    bool pending_video_swap = false;
+    bool pending_osd_swap = false;
     bool modeset_done = false;
     uint64_t pending_dq_ns = 0;
     uint64_t last_presented_seq = 0;
@@ -344,6 +360,15 @@ struct CamPipelineState {
     int front_dumb = 0;
     int back_dumb = 1;
 
+    // M3 OSD 双 ARGB8888 Dumb Buffer 轮转与视频优先调度
+    int front_osd = 0;
+    int back_osd = 1;
+    uint64_t total_osd_flips = 0;
+    uint64_t window_osd_flips = 0;
+    uint64_t osd_only_flips = 0;
+    bool can_osd_only_this_gap = false;  // 每完成一帧视频翻页后仅允许抢占 1 个空闲 VSync 时隙
+    uint64_t last_video_flip_done_ns = 0;
+
     vp::Metrics* metrics = nullptr;
 };
 
@@ -351,19 +376,90 @@ void onCamPageFlip(int /*fd*/, unsigned int /*frame*/, unsigned int /*sec*/,
                    unsigned int /*usec*/, void* user_data) {
     auto* st = static_cast<CamPipelineState*>(user_data);
     uint64_t now_ns = monotonicNowNs();
-    uint64_t lat_us = (now_ns >= st->pending_dq_ns) ? (now_ns - st->pending_dq_ns) / 1000ULL : 0;
-    bool is_unique = (!st->has_presented_seq) || (st->pending_seq != st->last_presented_seq);
-    st->has_presented_seq = true;
-    st->last_presented_seq = st->pending_seq;
+    const bool swapped_video = st->pending_video_swap;
 
-    if (st->zerocopy) {
-        // 关键：VSync 已切走，用 pending 覆盖 on_screen，旧帧 shared_ptr 自动析构投递归还令牌
-        st->on_screen_frame = std::move(st->pending_frame);
-    } else {
-        std::swap(st->front_dumb, st->back_dumb);
+    if (swapped_video) {
+        uint64_t lat_us = (now_ns >= st->pending_dq_ns)
+                              ? (now_ns - st->pending_dq_ns) / 1000ULL
+                              : 0;
+        bool is_unique = (!st->has_presented_seq) || (st->pending_seq != st->last_presented_seq);
+        st->has_presented_seq = true;
+        st->last_presented_seq = st->pending_seq;
+
+        if (st->zerocopy) {
+            // 关键：VSync 已切走，用 pending 覆盖 on_screen，旧帧 shared_ptr 自动析构投递归还令牌
+            st->on_screen_frame = std::move(st->pending_frame);
+        } else {
+            std::swap(st->front_dumb, st->back_dumb);
+        }
+        st->pending_video_swap = false;
+        st->can_osd_only_this_gap = true;
+        st->last_video_flip_done_ns = now_ns;
+        st->metrics->onFlipComplete(lat_us, is_unique);
     }
+
+    if (st->pending_osd_swap) {
+        std::swap(st->front_osd, st->back_osd);
+        ++st->total_osd_flips;
+        ++st->window_osd_flips;
+        if (!swapped_video) {
+            // 独立 OSD 翻页不触碰 on_screen_frame，也不虚增视频 flip 计数
+            ++st->osd_only_flips;
+        }
+        st->pending_osd_swap = false;
+    }
+
     st->flip_pending = false;
-    st->metrics->onFlipComplete(lat_us, is_unique);
+}
+
+vp::OsdHudInfo buildHudInfo(const char* tag, const AppOptions& opts,
+                            const vp::V4l2Camera& camera, const vp::DrmCompositor& display,
+                            const vp::Metrics::Snapshot& snap, double osd_fps) {
+    vp::OsdHudInfo hud;
+    hud.mode_tag = tag;
+    hud.cap_fps = snap.cap_fps;
+    hud.flip_fps = snap.flip_fps;
+    hud.osd_fps = osd_fps;
+    hud.cpu_pct = snap.cpu_pct;
+    hud.lat_us = snap.last_lat_us;
+    hud.avg_copy_us = snap.avg_copy_us;
+    hud.dropped = snap.total_dropped;
+    hud.cam_w = camera.width();
+    hud.cam_h = camera.height();
+    hud.disp_w = display.width();
+    hud.disp_h = display.height();
+    hud.rotate_deg = opts.rotate_deg;
+    hud.flip_mode = opts.flip_mode;
+    return hud;
+}
+
+std::vector<vp::OsdBox> buildDemoBoxes(uint64_t now_ns, uint64_t start_ns,
+                                       uint32_t disp_w, uint32_t disp_h, bool enabled) {
+    std::vector<vp::OsdBox> boxes;
+    if (!enabled || disp_w < 400 || disp_h < 300) {
+        return boxes;
+    }
+    double t = static_cast<double>(now_ns - start_ns) / 1e9;
+    int32_t bw = 280;
+    int32_t bh = 190;
+    int32_t min_x = 40;
+    int32_t max_x = static_cast<int32_t>(disp_w) - bw - 40;
+    int32_t min_y = 110;
+    int32_t max_y = static_cast<int32_t>(disp_h) - bh - 40;
+    int32_t cx = (min_x + max_x) / 2;
+    int32_t cy = (min_y + max_y) / 2;
+    int32_t rx = std::max(0, (max_x - min_x) / 2 - 40);
+    int32_t ry = std::max(0, (max_y - min_y) / 2 - 40);
+
+    vp::OsdBox box;
+    box.x = cx + static_cast<int32_t>(std::sin(t * 0.9) * rx);
+    box.y = cy + static_cast<int32_t>(std::cos(t * 0.65) * ry);
+    box.w = bw;
+    box.h = bh;
+    box.argb = 0xEE22C55Eu;
+    box.label = "DEMO_OBJ 0.98";
+    boxes.push_back(box);
+    return boxes;
 }
 
 int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
@@ -416,6 +512,8 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
     drm_cfg.required_format = DRM_FORMAT_NV12;
     drm_cfg.color_range = eff_range;
     drm_cfg.color_encoding = opts.color_encoding;
+    drm_cfg.enable_overlay = opts.enable_osd;
+    drm_cfg.overlay_format = DRM_FORMAT_ARGB8888;
 
     std::cout << "[" << tag << "] Starting v4l2=" << opts.v4l2_dev
               << " cam=" << camera.width() << "x" << camera.height()
@@ -425,6 +523,7 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
               << " bufs=" << opts.buffers
               << " rotate=" << opts.rotate_deg
               << " flip=" << opts.flip_mode
+              << " osd=" << (opts.enable_osd ? (std::to_string(opts.osd_hz) + "Hz") : "off")
               << " duration=" << opts.duration_sec << "s\n";
 
     vp::DrmCompositor display(drm_cfg);
@@ -459,7 +558,11 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
                   << " fb_ids=[" << dumb_bufs[0].fb_id << ", " << dumb_bufs[1].fb_id << "]\n";
     }
 
-    if (!camera.start()) {
+    vp::DumbBuffer osd_bufs[2];
+    vp::OsdRenderer osd_renderer(2);
+    auto release_all_buffers = [&]() {
+        display.destroyDumbBuffer(osd_bufs[0]);
+        display.destroyDumbBuffer(osd_bufs[1]);
         if (zerocopy) {
             for (auto& s : camera.slots()) {
                 display.releaseDmabuf(s);
@@ -468,11 +571,28 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
             display.destroyDumbBuffer(dumb_bufs[0]);
             display.destroyDumbBuffer(dumb_bufs[1]);
         }
+    };
+
+    if (opts.enable_osd) {
+        if (!display.createArgbDumbBuffer(display.width(), display.height(), osd_bufs[0]) ||
+            !display.createArgbDumbBuffer(display.width(), display.height(), osd_bufs[1])) {
+            release_all_buffers();
+            return 1;
+        }
+        std::cout << "[" << tag << "] Created 2 ARGB8888 OSD buffers: "
+                  << osd_bufs[0].width << "x" << osd_bufs[0].height
+                  << " pitch=" << osd_bufs[0].pitch
+                  << " fb_ids=[" << osd_bufs[0].fb_id << ", " << osd_bufs[1].fb_id << "]\n";
+    }
+
+    if (!camera.start()) {
+        release_all_buffers();
         return 1;
     }
 
     vp::Rect src_rect{0, 0, camera.width(), camera.height()};
     vp::Rect dst_rect{0, 0, display.width(), display.height()};
+    vp::Rect osd_rect{0, 0, display.width(), display.height()};
 
     drmEventContext evctx{};
     evctx.version = DRM_EVENT_CONTEXT_VERSION;
@@ -481,10 +601,31 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
     vp::Metrics metrics;
     CamPipelineState st;
     st.zerocopy = zerocopy;
+    st.enable_osd = opts.enable_osd;
     st.metrics = &metrics;
 
     const uint64_t start_ns = monotonicNowNs();
     metrics.start(start_ns);
+
+    const uint64_t osd_interval_ns =
+        opts.enable_osd ? (1000000000ULL / opts.osd_hz) : 0;
+    uint64_t last_osd_draw_ns = start_ns;
+    uint64_t last_osd_win_ns = start_ns;
+    double cur_osd_fps = 0.0;
+    uint64_t osd_draw_us_sum = 0;
+    uint64_t osd_draw_cnt = 0;
+
+    if (opts.enable_osd) {
+        auto hud = buildHudInfo(tag, opts, camera, display, metrics.latestSnapshot(), 0.0);
+        auto boxes = buildDemoBoxes(start_ns, start_ns, display.width(), display.height(),
+                                    opts.osd_demo_box);
+        uint64_t us = osd_renderer.renderFrame(osd_bufs[st.front_osd],
+                                               static_cast<size_t>(st.front_osd),
+                                               hud, boxes, true);
+        osd_draw_us_sum += us;
+        ++osd_draw_cnt;
+        last_osd_draw_ns = start_ns;
+    }
 
     struct pollfd pfds[2]{};
     pfds[0].fd = camera.fd();
@@ -509,6 +650,19 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
                 uint64_t rem_ms = ((end_ns - now_ns) + 999999ULL) / 1000000ULL;
                 if (rem_ms < static_cast<uint64_t>(wait_ms)) {
                     wait_ms = static_cast<int>(rem_ms);
+                }
+            }
+        }
+        // 仅当本帧视频间隔允许插入 1 次独立 OSD 翻页时，才缩短 poll 超时
+        if (opts.enable_osd && st.modeset_done && !st.flip_pending &&
+            st.can_osd_only_this_gap && osd_interval_ns > 0) {
+            uint64_t next_osd_ns = last_osd_draw_ns + osd_interval_ns;
+            if (now_ns >= next_osd_ns) {
+                wait_ms = 0;
+            } else {
+                uint64_t osd_wait_ms = ((next_osd_ns - now_ns) + 999999ULL) / 1000000ULL;
+                if (osd_wait_ms < static_cast<uint64_t>(wait_ms)) {
+                    wait_ms = static_cast<int>(osd_wait_ms);
                 }
             }
         }
@@ -566,12 +720,18 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
                     }
 
                     if (!st.modeset_done) {
+                        uint32_t init_ovl_fb = opts.enable_osd ? osd_bufs[st.front_osd].fb_id : 0;
                         if (!display.commitModeset(fb_id, src_rect, dst_rect,
-                                                   eff_range, opts.color_encoding)) {
+                                                   eff_range, opts.color_encoding,
+                                                   init_ovl_fb,
+                                                   opts.enable_osd ? &osd_rect : nullptr,
+                                                   opts.enable_osd ? &osd_rect : nullptr)) {
                             had_error = true;
                             break;
                         }
                         st.modeset_done = true;
+                        st.can_osd_only_this_gap = true;
+                        st.last_video_flip_done_ns = monotonicNowNs();
                         st.has_presented_seq = true;
                         st.last_presented_seq = frame->sequence;
                         uint64_t dq_mono_ns = frame->dq_mono_ns;
@@ -580,15 +740,41 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
                         }
                         uint64_t lat_us = (monotonicNowNs() - dq_mono_ns) / 1000ULL;
                         metrics.onFlipComplete(lat_us, true);
+                        if (opts.enable_osd) {
+                            ++st.total_osd_flips;
+                            ++st.window_osd_flips;
+                        }
                     } else {
+                        uint32_t ovl_fb = 0;
+                        uint64_t cur_ns = monotonicNowNs();
+                        if (opts.enable_osd && osd_interval_ns > 0 &&
+                            (cur_ns - last_osd_draw_ns) >= osd_interval_ns) {
+                            auto hud = buildHudInfo(tag, opts, camera, display,
+                                                    metrics.latestSnapshot(), cur_osd_fps);
+                            auto boxes = buildDemoBoxes(cur_ns, start_ns,
+                                                        display.width(), display.height(),
+                                                        opts.osd_demo_box);
+                            uint64_t us = osd_renderer.renderFrame(
+                                osd_bufs[st.back_osd], static_cast<size_t>(st.back_osd),
+                                hud, boxes, true);
+                            osd_draw_us_sum += us;
+                            ++osd_draw_cnt;
+                            last_osd_draw_ns = cur_ns;
+                            ovl_fb = osd_bufs[st.back_osd].fb_id;
+                        }
+
                         st.flip_pending = true;
+                        st.pending_video_swap = true;
+                        st.pending_osd_swap = (ovl_fb != 0);
                         st.pending_dq_ns = frame->dq_mono_ns;
                         st.pending_seq = frame->sequence;
                         if (zerocopy) {
                             st.pending_frame = std::move(frame);
                         }
-                        if (!display.commitPageFlip(fb_id, &st)) {
+                        if (!display.commitPageFlipPlanes(fb_id, ovl_fb, &st)) {
                             st.flip_pending = false;
+                            st.pending_video_swap = false;
+                            st.pending_osd_swap = false;
                             st.pending_frame.reset();
                             had_error = true;
                             break;
@@ -598,8 +784,63 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
             }
         }
 
+        // 3. 独立 OSD 翻页（视频优先：每帧视频间隔最多插入 1 次，且距视频翻页完成 <= 10ms）
+        // 避免高频 OSD 抢占下一个 30fps 摄像头帧的 VSync 时隙导致 drop_busy。
+        if (opts.enable_osd && st.modeset_done && !st.flip_pending &&
+            st.can_osd_only_this_gap && osd_interval_ns > 0) {
+            uint64_t cur_ns = monotonicNowNs();
+            bool inside_safe_gap = (cur_ns >= st.last_video_flip_done_ns) &&
+                                   ((cur_ns - st.last_video_flip_done_ns) <= 10000000ULL);
+            if (!inside_safe_gap) {
+                // 已接近下一帧视频到达窗口，放弃插入，改随下一帧视频合批翻页
+                st.can_osd_only_this_gap = false;
+            } else if ((cur_ns - last_osd_draw_ns) >= osd_interval_ns) {
+                auto hud = buildHudInfo(tag, opts, camera, display,
+                                        metrics.latestSnapshot(), cur_osd_fps);
+                auto boxes = buildDemoBoxes(cur_ns, start_ns,
+                                            display.width(), display.height(),
+                                            opts.osd_demo_box);
+                uint64_t us = osd_renderer.renderFrame(
+                    osd_bufs[st.back_osd], static_cast<size_t>(st.back_osd),
+                    hud, boxes, true);
+                osd_draw_us_sum += us;
+                ++osd_draw_cnt;
+                last_osd_draw_ns = cur_ns;
+
+                st.can_osd_only_this_gap = false;
+                st.flip_pending = true;
+                st.pending_video_swap = false;
+                st.pending_osd_swap = true;
+                if (!display.commitPageFlipPlanes(0, osd_bufs[st.back_osd].fb_id, &st)) {
+                    st.flip_pending = false;
+                    st.pending_osd_swap = false;
+                    had_error = true;
+                    break;
+                }
+            }
+        }
+
         camera.reclaimReturnedBuffers();
-        metrics.maybeReportWindow(monotonicNowNs(), tag);
+        uint64_t rep_ns = monotonicNowNs();
+        std::string extra;
+        if (opts.enable_osd && (rep_ns - last_osd_win_ns) >= 1000000000ULL) {
+            double osd_sec = static_cast<double>(rep_ns - last_osd_win_ns) / 1e9;
+            cur_osd_fps = static_cast<double>(st.window_osd_flips) / osd_sec;
+            double avg_osd_us = osd_draw_cnt
+                                    ? static_cast<double>(osd_draw_us_sum) /
+                                          static_cast<double>(osd_draw_cnt)
+                                    : 0.0;
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(2)
+                << " osd_fps=" << cur_osd_fps
+                << " avg_osd_us=" << avg_osd_us
+                << " osd_only=" << st.osd_only_flips;
+            extra = oss.str();
+        }
+        if (metrics.maybeReportWindow(rep_ns, tag, extra) && opts.enable_osd) {
+            st.window_osd_flips = 0;
+            last_osd_win_ns = rep_ns;
+        }
     }
 
     // 退出排空：若仍有在途异步翻页，最多等待 500ms（绝对截止时间）
@@ -631,22 +872,34 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
         }
     }
 
-    metrics.printSummary(monotonicNowNs(), tag);
+    uint64_t end_now_ns = monotonicNowNs();
+    std::string summary_extra;
+    if (opts.enable_osd) {
+        double total_sec = static_cast<double>(end_now_ns - start_ns) / 1e9;
+        if (total_sec <= 0.0) {
+            total_sec = 1e-9;
+        }
+        double osd_fps = static_cast<double>(st.total_osd_flips) / total_sec;
+        double avg_osd_us = osd_draw_cnt
+                                ? static_cast<double>(osd_draw_us_sum) /
+                                      static_cast<double>(osd_draw_cnt)
+                                : 0.0;
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2)
+            << " osd_fps=" << osd_fps
+            << " avg_osd_us=" << avg_osd_us
+            << " osd_flips=" << st.total_osd_flips
+            << " osd_only_flips=" << st.osd_only_flips;
+        summary_extra = oss.str();
+    }
+    metrics.printSummary(end_now_ns, tag, summary_extra);
 
-    // 严格逆序释放：先解绑显示层 -> 释放帧引用 -> 停流 -> 移除 FB/GEM/Dumb -> 清理队列与 fd
+    // 严格逆序释放：先同步解绑 Primary+Overlay -> 释放帧引用 -> 停流 -> 销毁全部缓冲
     display.disablePlane();
     st.pending_frame.reset();
     st.on_screen_frame.reset();
     camera.stop();
-
-    if (zerocopy) {
-        for (auto& slot : camera.slots()) {
-            display.releaseDmabuf(slot);
-        }
-    } else {
-        display.destroyDumbBuffer(dumb_bufs[0]);
-        display.destroyDumbBuffer(dumb_bufs[1]);
-    }
+    release_all_buffers();
     camera.cleanup();
     display.cleanup();
 
@@ -752,6 +1005,20 @@ int main(int argc, char** argv) {
                 return 2;
             }
             opts.sensor_subdev = v;
+        } else if (std::strcmp(arg, "--osd") == 0) {
+            opts.enable_osd = true;
+        } else if (std::strcmp(arg, "--osd-hz") == 0 && i + 1 < argc) {
+            const char* v = argv[++i];
+            if (!parseU64Arg(v, num) || num < 1 || num > 60) {
+                std::cerr << "[CLI] Invalid --osd-hz: " << v << " (supported: 1..60)\n";
+                printUsage(argv[0]);
+                return 2;
+            }
+            opts.osd_hz = static_cast<uint32_t>(num);
+            opts.osd_hz_set = true;
+        } else if (std::strcmp(arg, "--no-osd-demo-box") == 0) {
+            opts.osd_demo_box = false;
+            opts.osd_demo_flag_set = true;
         } else {
             std::cerr << "[CLI] Unknown or invalid option: " << arg << "\n";
             printUsage(argv[0]);
@@ -760,8 +1027,9 @@ int main(int argc, char** argv) {
     }
 
     if (opts.mode == "m1" &&
-        (opts.rotate_deg != 0 || opts.flip_mode != "none" || !opts.sensor_subdev.empty())) {
-        std::cerr << "[CLI] --rotate/--flip/--sensor-subdev require camera mode "
+        (opts.rotate_deg != 0 || opts.flip_mode != "none" || !opts.sensor_subdev.empty() ||
+         opts.enable_osd || opts.osd_hz_set || opts.osd_demo_flag_set)) {
+        std::cerr << "[CLI] Camera/OSD options require camera mode "
                   << "(--mode copy or zerocopy)\n";
         printUsage(argv[0]);
         return 2;

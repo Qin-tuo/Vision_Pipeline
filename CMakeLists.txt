@@ -14,6 +14,7 @@ add_executable(vision_app
     src/main.cpp
     src/capture/v4l2_camera.cpp
     src/display/drm_compositor.cpp
+    src/display/osd_renderer.cpp
 )
 
 target_include_directories(vision_app PRIVATE

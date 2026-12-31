@@ -4,7 +4,7 @@
 
 - **M1（✅）**：DRM Atomic KMS 底座 + Dumb Buffer 双缓冲 `60 fps` 无撕裂翻页 + 故障注入加固
 - **M2（✅）**：`V4l2Camera`（连续 `1080p NV12` + `EXPBUF` + 代次安全归还）+ `--mode copy` vs `--mode zerocopy` 公平对比
-- **M3（待）**：`DrmCompositor` 双 Plane（`NV12` 视频层 + `ARGB8888` 透明 OSD 层）
+- **M3（✅）**：`DrmCompositor` 双 Plane（`NV12` 视频层 + `ARGB8888` 透明 OSD 层）+ 脏矩形渲染器
 - **M4（待）**：`FrameSyncer` 三路时间滑窗同步（`max_skew_ms >= 22ms` + 断流降级）
 - **M5（待）**：`RgaProcessor` + `RknnEngine` 零拷贝模型识别（先 `AUTO` 再测双核）
 - **M6（待）**：带框 `MppEncoder` 硬编 + `MediaMTX`（RTSP/WebRTC）+ Eth 传图 + 2h 烤机
@@ -47,6 +47,11 @@ sudo ./build/vision_app --mode zerocopy --v4l2-dev /dev/video33 --cam-width 1920
 sudo ./build/vision_app --mode zerocopy --rotate 180 --duration 10
 sudo ./build/vision_app --mode zerocopy --flip h --duration 10       # none|h|v|hv
 sudo ./build/vision_app --mode zerocopy --sensor-subdev /dev/v4l-subdev5 --rotate 180 --flip h --duration 10
+
+# M3: 双 Plane 硬件 OSD（Plane 56 NV12 视频层 + Plane 140 ARGB8888 Coverage 叠加层）
+sudo ./build/vision_app --mode zerocopy --osd --osd-hz 10 --duration 10
+sudo ./build/vision_app --mode zerocopy --osd --osd-hz 60 --duration 5   # 压测帧间独立 OSD 翻页
+sudo ./build/vision_app --mode zerocopy --osd --rotate 180 --duration 5  # 验证视频倒装而 OSD 保持正立
 ```
 
 ## RK3576 旋转/镜像硬件约束说明

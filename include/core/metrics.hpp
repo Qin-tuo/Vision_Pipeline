@@ -72,10 +72,22 @@ public:
         latencies_us_.push_back(dq_to_flip_us);
     }
 
-    void maybeReportWindow(uint64_t now_ns, const char* tag) {
+    struct Snapshot {
+        double cap_fps = 0.0;
+        double flip_fps = 0.0;
+        double cpu_pct = 0.0;
+        double avg_copy_us = 0.0;
+        double last_lat_us = 0.0;
+        uint64_t total_dropped = 0;
+    };
+
+    Snapshot latestSnapshot() const { return last_snapshot_; }
+
+    bool maybeReportWindow(uint64_t now_ns, const char* tag,
+                           const std::string& extra_suffix = "") {
         uint64_t elapsed_ns = now_ns - window_start_ns_;
         if (elapsed_ns < 1000000000ULL) {
-            return;
+            return false;
         }
         double sec = static_cast<double>(elapsed_ns) / 1e9;
         uint64_t cur_ticks = readProcessCpuTicks();
@@ -89,15 +101,25 @@ public:
                                  ? static_cast<double>(win_copy_us_) / static_cast<double>(win_copy_cnt_)
                                  : 0.0;
 
+        last_snapshot_.cap_fps = win_captured_ / sec;
+        last_snapshot_.flip_fps = win_flips_ / sec;
+        last_snapshot_.cpu_pct = cpu_pct;
+        last_snapshot_.avg_copy_us = avg_copy_us;
+        last_snapshot_.last_lat_us = latencies_us_.empty()
+                                         ? 0.0
+                                         : static_cast<double>(latencies_us_.back());
+        last_snapshot_.total_dropped = tot_drop_busy_ + tot_drop_other_ + tot_seq_gaps_;
+
         std::cout << std::fixed << std::setprecision(2)
-                  << "[" << tag << "] cap_fps=" << (win_captured_ / sec)
+                  << "[" << tag << "] cap_fps=" << last_snapshot_.cap_fps
                   << " unique_fps=" << (win_unique_ / sec)
-                  << " flip_fps=" << (win_flips_ / sec)
+                  << " flip_fps=" << last_snapshot_.flip_fps
                   << " cpu=" << cpu_pct << "%"
                   << " copy_us=" << avg_copy_us
                   << " drop_busy=" << win_drop_busy_
                   << " seq_gap=" << win_seq_gaps_
                   << " peak_inflight=" << peak_in_flight_
+                  << extra_suffix
                   << "\n";
 
         window_start_ns_ = now_ns;
@@ -110,9 +132,11 @@ public:
         win_seq_gaps_ = 0;
         win_copy_us_ = 0;
         win_copy_cnt_ = 0;
+        return true;
     }
 
-    void printSummary(uint64_t now_ns, const char* tag) {
+    void printSummary(uint64_t now_ns, const char* tag,
+                      const std::string& extra_suffix = "") {
         double sec = static_cast<double>(now_ns - start_ns_) / 1e9;
         if (sec <= 0.0) {
             sec = 1e-9;
@@ -146,6 +170,7 @@ public:
                   << " drop_other=" << tot_drop_other_
                   << " seq_gap=" << tot_seq_gaps_
                   << " peak_inflight=" << peak_in_flight_
+                  << extra_suffix
                   << "\n";
     }
 
@@ -216,6 +241,7 @@ private:
     uint64_t tot_copy_cnt_ = 0;
 
     uint32_t peak_in_flight_ = 0;
+    Snapshot last_snapshot_{};
     std::vector<uint64_t> latencies_us_;
 };
 
