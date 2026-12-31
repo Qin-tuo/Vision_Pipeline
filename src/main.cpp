@@ -19,6 +19,8 @@
 #include <drm_fourcc.h>
 #include <linux/videodev2.h>
 
+#include "accel/rga_processor.hpp"
+#include "accel/rknn_engine.hpp"
 #include "capture/mock_camera.hpp"
 #include "capture/v4l2_camera.hpp"
 #include "core/leaky_queue.hpp"
@@ -94,6 +96,9 @@ struct AppOptions {
     uint32_t mock_drop_cam = 0;  // 0=none, 1..3
     double mock_drop_at = 2.0;
     double mock_drop_len = 2.0;
+    // M5 RGA + RKNN options
+    std::string rknn_model;
+    vp::NpuCoreMode npu_core = vp::NpuCoreMode::kAuto;
 };
 
 void printUsage(const char* prog) {
@@ -108,7 +113,9 @@ void printUsage(const char* prog) {
               << "  --buffers <n>                    V4L2 buffer count (default: 6)\n"
               << "  --color-range <auto|full|limited> DRM COLOR_RANGE (default: auto)\n"
               << "  --color-encoding <default|bt601|bt709> DRM COLOR_ENCODING (default: default)\n"
-              << "  --rotate <0|180>                 Sensor rotation (90/270 requires RGA in M5)\n"
+              << "  --rotate <0|90|180|270>          0/180 via sensor, 90/270 via RGA 2D hardware\n"
+              << "  --rknn-model <path>              Enable M5 async RGA+RKNN zero-copy inference\n"
+              << "  --npu-core <auto|0|1|01>         RKNN NPU core mask (default: auto)\n"
               << "  --flip <none|h|v|hv>             Sensor mirror/flip (XOR combined with --rotate)\n"
               << "  --sensor-subdev <path>           Override sensor subdev path (default: auto)\n"
               << "  --osd                            Enable M3 dual-plane ARGB8888 hardware OSD\n"
@@ -494,6 +501,11 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
     cam_cfg.height = opts.cam_h;
     cam_cfg.fourcc = V4L2_PIX_FMT_NV12;
     cam_cfg.buffer_count = opts.buffers;
+    const bool rga_rotate = (opts.rotate_deg == 90 || opts.rotate_deg == 270);
+    if (rga_rotate && !zerocopy) {
+        std::cerr << "[CLI] --rotate 90/270 requires --mode zerocopy (RGA DMA-BUF path)\n";
+        return 2;
+    }
     cam_cfg.export_dmabuf = zerocopy;
     cam_cfg.mmap_buffers = !zerocopy;
     bool hflip = (opts.rotate_deg == 180);
@@ -579,9 +591,29 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
                   << " fb_ids=[" << dumb_bufs[0].fb_id << ", " << dumb_bufs[1].fb_id << "]\n";
     }
 
+    // M5: RGA 2D 加速器（用于 90/270 旋转与 RKNN 零拷贝预处理）
+    vp::RgaProcessor rga;
+    const bool need_rga = rga_rotate || !opts.rknn_model.empty();
+    if (need_rga && !rga.init()) {
+        for (auto& s : camera.slots()) display.releaseDmabuf(s);
+        return 1;
+    }
+
+    vp::DumbBuffer rot_bufs[2];
+    int rot_fds[2] = {-1, -1};
+    uint32_t rot_w = rga_rotate ? camera.height() : camera.width();
+    uint32_t rot_h = rga_rotate ? camera.width() : camera.height();
+
     vp::DumbBuffer osd_bufs[2];
     vp::OsdRenderer osd_renderer(2);
     auto release_all_buffers = [&]() {
+        for (int i = 0; i < 2; ++i) {
+            if (rot_fds[i] >= 0) {
+                close(rot_fds[i]);
+                rot_fds[i] = -1;
+            }
+            display.destroyDumbBuffer(rot_bufs[i]);
+        }
         display.destroyDumbBuffer(osd_bufs[0]);
         display.destroyDumbBuffer(osd_bufs[1]);
         if (zerocopy) {
@@ -593,6 +625,36 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
             display.destroyDumbBuffer(dumb_bufs[1]);
         }
     };
+
+    if (rga_rotate) {
+        if (!display.createNv12DumbBuffer(rot_w, rot_h, rot_bufs[0]) ||
+            !display.createNv12DumbBuffer(rot_w, rot_h, rot_bufs[1]) ||
+            !display.exportDumbBufferDmabuf(rot_bufs[0], rot_fds[0]) ||
+            !display.exportDumbBufferDmabuf(rot_bufs[1], rot_fds[1])) {
+            release_all_buffers();
+            return 1;
+        }
+        std::cout << "[" << tag << "] Created 2 RGA rotated NV12 buffers: "
+                  << rot_w << "x" << rot_h << " pitch=" << rot_bufs[0].pitch
+                  << " fds=[" << rot_fds[0] << "," << rot_fds[1] << "]\n";
+    }
+
+    std::unique_ptr<vp::RknnEngine> rknn;
+    if (!opts.rknn_model.empty()) {
+        if (!zerocopy) {
+            std::cerr << "[CLI] --rknn-model requires --mode zerocopy\n";
+            release_all_buffers();
+            return 2;
+        }
+        vp::RknnEngine::Config rc;
+        rc.model_path = opts.rknn_model;
+        rc.core_mode = opts.npu_core;
+        rknn = std::make_unique<vp::RknnEngine>(rc);
+        if (!rknn->init()) {
+            release_all_buffers();
+            return 1;
+        }
+    }
 
     if (opts.enable_osd) {
         if (!display.createArgbDumbBuffer(display.width(), display.height(), osd_bufs[0]) ||
@@ -611,9 +673,87 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
         return 1;
     }
 
-    vp::Rect src_rect{0, 0, camera.width(), camera.height()};
+    vp::Rect src_rect{0, 0, rot_w, rot_h};
     vp::Rect dst_rect{0, 0, display.width(), display.height()};
+    if (rga_rotate) {
+        // 竖图居中贴合横屏，保持宽高比不拉伸（偶数对齐满足 NV12 要求）
+        uint32_t fit_h = display.height();
+        uint32_t fit_w = static_cast<uint32_t>(
+            (static_cast<uint64_t>(rot_w) * fit_h) / rot_h) & ~1u;
+        if (fit_w > display.width()) {
+            fit_w = display.width() & ~1u;
+            fit_h = static_cast<uint32_t>(
+                (static_cast<uint64_t>(rot_h) * fit_w) / rot_w) & ~1u;
+        }
+        dst_rect.x = ((display.width() - fit_w) / 2u) & ~1u;
+        dst_rect.y = ((display.height() - fit_h) / 2u) & ~1u;
+        dst_rect.w = fit_w;
+        dst_rect.h = fit_h;
+    }
     vp::Rect osd_rect{0, 0, display.width(), display.height()};
+
+    // M5 异步 RKNN 推理线程（LeakyQueue(1) 隔离背压；RGA 完成后立即释放 V4L2 源帧）
+    vp::LeakyQueue<vp::VideoFramePtr> ai_queue(1);
+    std::mutex ai_res_mutex;
+    vp::InferResult latest_ai;
+    std::atomic<uint64_t> ai_count{0};
+    std::atomic<uint64_t> ai_rga_us_sum{0};
+    std::atomic<uint64_t> ai_infer_us_sum{0};
+    std::atomic<uint64_t> rga_rot_us_sum{0};
+    std::atomic<uint64_t> rga_rot_cnt{0};
+    std::thread ai_thread;
+    if (rknn) {
+        ai_thread = std::thread([&]() {
+            vp::VideoFramePtr af;
+            while (ai_queue.pop(af)) {
+                if (!af || af->dmabuf_fd < 0) {
+                    continue;
+                }
+                vp::LetterboxMeta lb{};
+                uint32_t rga_us = 0;
+                uint32_t cam_id = af->cam_id;
+                uint64_t gen = af->generation;
+                uint64_t seq = af->sequence;
+                uint64_t pts = af->pts_ns;
+                bool rga_ok = rga.nv12ToRgbLetterbox(
+                    af->dmabuf_fd, af->width, af->height, af->stride,
+                    rknn->inputDmabufFd(), rknn->inputWidth(), rknn->inputHeight(),
+                    lb, &rga_us);
+                // 关键：RGA 写完 NPU 输入缓冲后立刻归还 V4L2 帧，不等 NPU 推理结束
+                af.reset();
+                if (!rga_ok) {
+                    continue;
+                }
+                vp::InferResult res;
+                if (rknn->infer(cam_id, gen, seq, pts, lb, rga_us, res)) {
+                    ai_rga_us_sum.fetch_add(res.rga_time_us, std::memory_order_relaxed);
+                    ai_infer_us_sum.fetch_add(res.infer_time_us, std::memory_order_relaxed);
+                    ai_count.fetch_add(1, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lk(ai_res_mutex);
+                    latest_ai = std::move(res);
+                }
+            }
+        });
+    }
+    auto format_ai_line = [&]() -> std::string {
+        if (!rknn) {
+            return "";
+        }
+        uint64_t cnt = ai_count.load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(ai_res_mutex);
+        char buf[160];
+        if (cnt == 0) {
+            std::snprintf(buf, sizeof(buf), "AI:WARMING UP...");
+        } else {
+            std::snprintf(buf, sizeof(buf),
+                          "AI:%s (%.2f) | RGA:%uUS NPU:%uUS | INF:%llu DROP:%llu",
+                          latest_ai.top_label.c_str(), latest_ai.top_score,
+                          latest_ai.rga_time_us, latest_ai.infer_time_us,
+                          static_cast<unsigned long long>(cnt),
+                          static_cast<unsigned long long>(ai_queue.droppedCount()));
+        }
+        return std::string(buf);
+    };
 
     drmEventContext evctx{};
     evctx.version = DRM_EVENT_CONTEXT_VERSION;
@@ -729,8 +869,24 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
                     // 上一笔异步翻页尚未完成，丢弃当前帧（离开作用域自动投递归还令牌）
                     metrics.onDropBusy();
                 } else {
+                    if (rknn) {
+                        // 投递浅拷贝 shared_ptr 给异步 AI 线程（不阻塞主显示循环）
+                        ai_queue.push(frame);
+                    }
                     uint32_t fb_id = 0;
-                    if (zerocopy) {
+                    if (rga_rotate) {
+                        int target = st.modeset_done ? st.back_dumb : st.front_dumb;
+                        uint32_t rot_us = 0;
+                        if (!rga.rotateNv12(frame->dmabuf_fd, frame->width, frame->height,
+                                            frame->stride, rot_fds[target], rot_w, rot_h,
+                                            rot_bufs[target].pitch, opts.rotate_deg, &rot_us)) {
+                            had_error = true;
+                            break;
+                        }
+                        rga_rot_us_sum.fetch_add(rot_us, std::memory_order_relaxed);
+                        rga_rot_cnt.fetch_add(1, std::memory_order_relaxed);
+                        fb_id = rot_bufs[target].fb_id;
+                    } else if (zerocopy) {
                         fb_id = frame->fb_id;
                     } else {
                         uint64_t t0 = monotonicNowNs();
@@ -772,6 +928,7 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
                             (cur_ns - last_osd_draw_ns) >= osd_interval_ns) {
                             auto hud = buildHudInfo(tag, opts, camera, display,
                                                     metrics.latestSnapshot(), cur_osd_fps);
+                            hud.extra_line = format_ai_line();
                             auto boxes = buildDemoBoxes(cur_ns, start_ns,
                                                         display.width(), display.height(),
                                                         opts.osd_demo_box);
@@ -818,6 +975,7 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
             } else if ((cur_ns - last_osd_draw_ns) >= osd_interval_ns) {
                 auto hud = buildHudInfo(tag, opts, camera, display,
                                         metrics.latestSnapshot(), cur_osd_fps);
+                hud.extra_line = format_ai_line();
                 auto boxes = buildDemoBoxes(cur_ns, start_ns,
                                             display.width(), display.height(),
                                             opts.osd_demo_box);
@@ -857,6 +1015,18 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
                 << " avg_osd_us=" << avg_osd_us
                 << " osd_only=" << st.osd_only_flips;
             extra = oss.str();
+        }
+        if (rknn) {
+            uint64_t cnt = ai_count.load(std::memory_order_relaxed);
+            double avg_r = cnt ? static_cast<double>(ai_rga_us_sum.load()) / cnt : 0.0;
+            double avg_i = cnt ? static_cast<double>(ai_infer_us_sum.load()) / cnt : 0.0;
+            std::ostringstream aoss;
+            aoss << std::fixed << std::setprecision(1)
+                 << " ai_cnt=" << cnt
+                 << " rga_us=" << avg_r
+                 << " npu_us=" << avg_i
+                 << " ai_drop=" << ai_queue.droppedCount();
+            extra += aoss.str();
         }
         if (metrics.maybeReportWindow(rep_ns, tag, extra) && opts.enable_osd) {
             st.window_osd_flips = 0;
@@ -913,14 +1083,40 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
             << " osd_only_flips=" << st.osd_only_flips;
         summary_extra = oss.str();
     }
+    if (rknn) {
+        ai_queue.stop(/*drop_pending=*/true);
+        if (ai_thread.joinable()) ai_thread.join();
+        uint64_t cnt = ai_count.load();
+        double total_sec = std::max(1e-9, static_cast<double>(end_now_ns - start_ns) / 1e9);
+        double avg_r = cnt ? static_cast<double>(ai_rga_us_sum.load()) / cnt : 0.0;
+        double avg_i = cnt ? static_cast<double>(ai_infer_us_sum.load()) / cnt : 0.0;
+        std::lock_guard<std::mutex> lk(ai_res_mutex);
+        std::ostringstream aoss;
+        aoss << std::fixed << std::setprecision(2)
+             << " ai_fps=" << (static_cast<double>(cnt) / total_sec)
+             << " ai_cnt=" << cnt
+             << " avg_rga_us=" << avg_r
+             << " avg_infer_us=" << avg_i
+             << " ai_drop=" << ai_queue.droppedCount()
+             << " top=" << latest_ai.top_label << "(" << latest_ai.top_score << ")";
+        summary_extra += aoss.str();
+    }
+    if (rga_rotate) {
+        uint64_t rc = rga_rot_cnt.load();
+        double avg_rot = rc ? static_cast<double>(rga_rot_us_sum.load()) / rc : 0.0;
+        std::ostringstream ross;
+        ross << std::fixed << std::setprecision(2) << " avg_rga_rot_us=" << avg_rot;
+        summary_extra += ross.str();
+    }
     metrics.printSummary(end_now_ns, tag, summary_extra);
 
-    // 严格逆序释放：先同步解绑 Primary+Overlay -> 释放帧引用 -> 停流 -> 销毁全部缓冲
+    // 严格逆序释放：先同步解绑 Primary+Overlay -> 释放帧引用 -> 销毁全部缓冲 -> 停流 -> 释放 NPU
     display.disablePlane();
     st.pending_frame.reset();
     st.on_screen_frame.reset();
-    camera.stop();
     release_all_buffers();
+    camera.stop();
+    rknn.reset();
     camera.cleanup();
     display.cleanup();
 
@@ -1356,16 +1552,23 @@ int main(int argc, char** argv) {
                 printUsage(argv[0]);
                 return 2;
             }
-            if (num == 0 || num == 180) {
+            if (num == 0 || num == 90 || num == 180 || num == 270) {
                 opts.rotate_deg = static_cast<uint32_t>(num);
-            } else if (num == 90 || num == 270) {
-                std::cerr << "[CLI] --rotate 90/270 requires RK3576 RGA 2D hardware rotation "
-                          << "(planned in M5); currently supported: 0, 180\n";
+            } else {
+                std::cerr << "[CLI] Invalid --rotate: " << v << " (supported: 0, 90, 180, 270)\n";
                 printUsage(argv[0]);
                 return 2;
-            } else {
-                std::cerr << "[CLI] Invalid --rotate: " << v << " (supported: 0, 180)\n";
-                printUsage(argv[0]);
+            }
+        } else if (std::strcmp(arg, "--rknn-model") == 0 && i + 1 < argc) {
+            opts.rknn_model = argv[++i];
+        } else if (std::strcmp(arg, "--npu-core") == 0 && i + 1 < argc) {
+            std::string v = argv[++i];
+            if (v == "auto") opts.npu_core = vp::NpuCoreMode::kAuto;
+            else if (v == "0") opts.npu_core = vp::NpuCoreMode::kCore0;
+            else if (v == "1") opts.npu_core = vp::NpuCoreMode::kCore1;
+            else if (v == "01") opts.npu_core = vp::NpuCoreMode::kCore01;
+            else {
+                std::cerr << "[CLI] Invalid --npu-core: " << v << " (auto|0|1|01)\n";
                 return 2;
             }
         } else if (std::strcmp(arg, "--flip") == 0 && i + 1 < argc) {

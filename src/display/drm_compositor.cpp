@@ -580,6 +580,19 @@ bool DrmCompositor::createNv12DumbBuffer(uint32_t width, uint32_t height, DumbBu
     return true;
 }
 
+bool DrmCompositor::exportDumbBufferDmabuf(const DumbBuffer& buf, int& out_fd) const {
+    out_fd = -1;
+    if (fd_ < 0 || buf.handle == 0) {
+        return false;
+    }
+    if (drmPrimeHandleToFD(fd_, buf.handle, DRM_CLOEXEC | DRM_RDWR, &out_fd) != 0) {
+        std::cerr << "[DRM] drmPrimeHandleToFD failed: " << std::strerror(errno) << "\n";
+        out_fd = -1;
+        return false;
+    }
+    return true;
+}
+
 void DrmCompositor::destroyDumbBuffer(DumbBuffer& buf) {
     if (buf.fb_id != 0 && fd_ >= 0) {
         drmModeRmFB(fd_, buf.fb_id);

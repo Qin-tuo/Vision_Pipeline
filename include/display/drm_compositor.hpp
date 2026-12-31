@@ -129,6 +129,7 @@ public:
     bool createArgbDumbBuffer(uint32_t width, uint32_t height, DumbBuffer& out_buf);
     bool createNv12DumbBuffer(uint32_t width, uint32_t height, DumbBuffer& out_buf);
     void destroyDumbBuffer(DumbBuffer& buf);
+    bool exportDumbBufferDmabuf(const DumbBuffer& buf, int& out_fd) const;
 
     // M1 兼容重载（源/目标均取屏幕模式全尺寸）
     bool commitModeset(uint32_t fb_id);
