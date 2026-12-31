@@ -78,6 +78,50 @@ float computeIoU(const DetectionBox& a, const DetectionBox& b) {
     return (uni > 0.0f) ? (inter / uni) : 0.0f;
 }
 
+inline int8_t quantizeF32ToI8(float f32, int32_t zp, float scale) {
+    if (scale <= 0.0f) {
+        return -128;
+    }
+    int32_t val = static_cast<int32_t>((f32 / scale) + static_cast<float>(zp));
+    val = std::clamp<int32_t>(val, -128, 127);
+    return static_cast<int8_t>(val);
+}
+
+inline float dequantizeI8ToF32(int8_t q, int32_t zp, float scale) {
+    return (static_cast<float>(q) - static_cast<float>(zp)) * scale;
+}
+
+void applyClassAwareNms(std::vector<DetectionBox>& candidates, float nms_threshold,
+                        InferResult& out) {
+    std::sort(candidates.begin(), candidates.end(),
+              [](const DetectionBox& a, const DetectionBox& b) { return a.score > b.score; });
+
+    out.boxes.reserve(std::min<size_t>(32, candidates.size()));
+    std::vector<bool> suppressed(candidates.size(), false);
+    for (size_t i = 0; i < candidates.size() && out.boxes.size() < 32; ++i) {
+        if (suppressed[i]) {
+            continue;
+        }
+        out.boxes.push_back(candidates[i]);
+        for (size_t j = i + 1; j < candidates.size(); ++j) {
+            if (suppressed[j] || candidates[j].class_id != candidates[i].class_id) {
+                continue;
+            }
+            if (computeIoU(candidates[i], candidates[j]) > nms_threshold) {
+                suppressed[j] = true;
+            }
+        }
+    }
+
+    if (!out.boxes.empty()) {
+        out.top_label = out.boxes[0].label;
+        out.top_score = out.boxes[0].score;
+    } else {
+        out.top_label = "NONE";
+        out.top_score = 0.0f;
+    }
+}
+
 void computeDfl4(const float* raw, int dfl_len, float out_dist[4]) {
     float exp_t[32];
     for (int side = 0; side < 4; ++side) {
@@ -234,11 +278,33 @@ bool RknnEngine::init() {
         model_kind_ = ModelKind::kUnknown;
     }
 
+    use_native_int8_outputs_ = false;
+    prealloc_out_bufs_.clear();
+    if (model_kind_ == ModelKind::kYoloV8) {
+        bool all_i8 = true;
+        for (const auto& oa : output_attrs_) {
+            if (oa.type != RKNN_TENSOR_INT8 ||
+                oa.qnt_type != RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC ||
+                oa.size == 0) {
+                all_i8 = false;
+                break;
+            }
+        }
+        if (all_i8) {
+            use_native_int8_outputs_ = true;
+            prealloc_out_bufs_.resize(io_num_.n_output);
+            for (uint32_t i = 0; i < io_num_.n_output; ++i) {
+                prealloc_out_bufs_[i].resize(output_attrs_[i].size);
+            }
+        }
+    }
+
     std::cout << "[RKNN] Loaded " << cfg_.model_path
               << " input=" << in_w_ << "x" << in_h_ << "x" << in_c_
               << " in_dmabuf_fd=" << input_mem_->fd
               << " outputs=" << io_num_.n_output
               << " mode=" << modelKindName(model_kind_)
+              << " out_mode=" << (use_native_int8_outputs_ ? "int8_prealloc" : "fp32")
               << " conf=" << cfg_.conf_threshold
               << " nms=" << cfg_.nms_threshold << "\n";
     return true;
@@ -337,33 +403,117 @@ void RknnEngine::decodeYoloV8(const std::vector<rknn_output>& outputs,
         }
     }
 
-    std::sort(candidates.begin(), candidates.end(),
-              [](const DetectionBox& a, const DetectionBox& b) { return a.score > b.score; });
+    applyClassAwareNms(candidates, cfg_.nms_threshold, out);
+}
 
-    out.boxes.reserve(std::min<size_t>(32, candidates.size()));
-    std::vector<bool> suppressed(candidates.size(), false);
-    for (size_t i = 0; i < candidates.size() && out.boxes.size() < 32; ++i) {
-        if (suppressed[i]) {
+void RknnEngine::decodeYoloV8Int8(const std::vector<rknn_output>& outputs,
+                                  const LetterboxMeta& lb, InferResult& out) const {
+    const int output_per_branch = static_cast<int>(io_num_.n_output / 3);
+    const int dfl_len = static_cast<int>(output_attrs_[0].dims[1] / 4);
+    if (dfl_len < 1 || dfl_len > 32 || lb.scale <= 0.0f) {
+        return;
+    }
+
+    std::vector<DetectionBox> candidates;
+    candidates.reserve(64);
+    float dfl_raw[4 * 32];
+    float dist[4];
+
+    for (int b = 0; b < 3; ++b) {
+        const int box_idx = b * output_per_branch;
+        const int score_idx = box_idx + 1;
+        const int sum_idx = (output_per_branch == 3) ? (box_idx + 2) : -1;
+
+        const auto& ba = output_attrs_[box_idx];
+        const auto& sa = output_attrs_[score_idx];
+        const int grid_h = static_cast<int>(ba.dims[2]);
+        const int grid_w = static_cast<int>(ba.dims[3]);
+        const int num_cls = static_cast<int>(sa.dims[1]);
+        if (grid_h <= 0 || grid_w <= 0 || num_cls <= 0) {
             continue;
         }
-        out.boxes.push_back(candidates[i]);
-        for (size_t j = i + 1; j < candidates.size(); ++j) {
-            if (suppressed[j] || candidates[j].class_id != candidates[i].class_id) {
-                continue;
-            }
-            if (computeIoU(candidates[i], candidates[j]) > cfg_.nms_threshold) {
-                suppressed[j] = true;
+        const int grid_len = grid_h * grid_w;
+        const float stride = static_cast<float>(in_h_) / static_cast<float>(grid_h);
+
+        const int8_t score_thres_i8 = quantizeF32ToI8(cfg_.conf_threshold, sa.zp, sa.scale);
+        const int8_t sum_thres_i8 =
+            (sum_idx >= 0) ? quantizeF32ToI8(cfg_.conf_threshold,
+                                             output_attrs_[sum_idx].zp,
+                                             output_attrs_[sum_idx].scale)
+                           : -128;
+
+        const auto* box_ptr = static_cast<const int8_t*>(outputs[box_idx].buf);
+        const auto* score_ptr = static_cast<const int8_t*>(outputs[score_idx].buf);
+        const int8_t* sum_ptr = (sum_idx >= 0)
+                                    ? static_cast<const int8_t*>(outputs[sum_idx].buf)
+                                    : nullptr;
+        if (!box_ptr || !score_ptr) {
+            continue;
+        }
+
+        for (int i = 0; i < grid_h; ++i) {
+            for (int j = 0; j < grid_w; ++j) {
+                const int offset = i * grid_w + j;
+                // 仅读 1 字节 score_sum 跳过 ~99% 背景网格，避免触碰类别/框张量
+                if (sum_ptr && sum_ptr[offset] < sum_thres_i8) {
+                    continue;
+                }
+
+                int8_t max_score_i8 = score_thres_i8;
+                int max_cls = -1;
+                for (int c = 0; c < num_cls; ++c) {
+                    int8_t s = score_ptr[c * grid_len + offset];
+                    if (s >= score_thres_i8 && (max_cls < 0 || s > max_score_i8)) {
+                        max_score_i8 = s;
+                        max_cls = c;
+                    }
+                }
+                if (max_cls < 0) {
+                    continue;
+                }
+
+                const float score = dequantizeI8ToF32(max_score_i8, sa.zp, sa.scale);
+                if (score < cfg_.conf_threshold) {
+                    continue;
+                }
+
+                for (int k = 0; k < dfl_len * 4; ++k) {
+                    dfl_raw[k] = dequantizeI8ToF32(box_ptr[k * grid_len + offset],
+                                                   ba.zp, ba.scale);
+                }
+                computeDfl4(dfl_raw, dfl_len, dist);
+
+                float x1 = (-dist[0] + static_cast<float>(j) + 0.5f) * stride;
+                float y1 = (-dist[1] + static_cast<float>(i) + 0.5f) * stride;
+                float x2 = (dist[2] + static_cast<float>(j) + 0.5f) * stride;
+                float y2 = (dist[3] + static_cast<float>(i) + 0.5f) * stride;
+
+                float ox1 = std::clamp((x1 - static_cast<float>(lb.pad_x)) / lb.scale,
+                                       0.0f, static_cast<float>(lb.src_w));
+                float oy1 = std::clamp((y1 - static_cast<float>(lb.pad_y)) / lb.scale,
+                                       0.0f, static_cast<float>(lb.src_h));
+                float ox2 = std::clamp((x2 - static_cast<float>(lb.pad_x)) / lb.scale,
+                                       0.0f, static_cast<float>(lb.src_w));
+                float oy2 = std::clamp((y2 - static_cast<float>(lb.pad_y)) / lb.scale,
+                                       0.0f, static_cast<float>(lb.src_h));
+                if ((ox2 - ox1) < 2.0f || (oy2 - oy1) < 2.0f) {
+                    continue;
+                }
+
+                DetectionBox det;
+                det.x1 = ox1;
+                det.y1 = oy1;
+                det.x2 = ox2;
+                det.y2 = oy2;
+                det.score = score;
+                det.class_id = max_cls;
+                det.label = cocoClassName(max_cls);
+                candidates.push_back(std::move(det));
             }
         }
     }
 
-    if (!out.boxes.empty()) {
-        out.top_label = out.boxes[0].label;
-        out.top_score = out.boxes[0].score;
-    } else {
-        out.top_label = "NONE";
-        out.top_score = 0.0f;
-    }
+    applyClassAwareNms(candidates, cfg_.nms_threshold, out);
 }
 
 bool RknnEngine::infer(uint32_t cam_id, uint64_t generation, uint64_t sequence, uint64_t pts_ns,
@@ -382,8 +532,15 @@ bool RknnEngine::infer(uint32_t cam_id, uint64_t generation, uint64_t sequence, 
     std::vector<rknn_output> outputs(io_num_.n_output);
     for (uint32_t i = 0; i < io_num_.n_output; ++i) {
         outputs[i].index = i;
-        outputs[i].want_float = 1;
-        outputs[i].is_prealloc = 0;
+        if (use_native_int8_outputs_) {
+            outputs[i].want_float = 0;
+            outputs[i].is_prealloc = 1;
+            outputs[i].buf = prealloc_out_bufs_[i].data();
+            outputs[i].size = static_cast<uint32_t>(prealloc_out_bufs_[i].size());
+        } else {
+            outputs[i].want_float = 1;
+            outputs[i].is_prealloc = 0;
+        }
     }
     ret = rknn_outputs_get(ctx_, io_num_.n_output, outputs.data(), nullptr);
     if (ret != RKNN_SUCC) {
@@ -402,7 +559,11 @@ bool RknnEngine::infer(uint32_t cam_id, uint64_t generation, uint64_t sequence, 
     out.lb_pad_y = lb.pad_y;
 
     if (model_kind_ == ModelKind::kYoloV8) {
-        decodeYoloV8(outputs, lb, out);
+        if (use_native_int8_outputs_) {
+            decodeYoloV8Int8(outputs, lb, out);
+        } else {
+            decodeYoloV8(outputs, lb, out);
+        }
     } else if (model_kind_ == ModelKind::kClassifier && outputs[0].buf != nullptr) {
         const auto* scores = static_cast<const float*>(outputs[0].buf);
         const uint32_t n = output_attrs_[0].n_elems;
@@ -436,6 +597,8 @@ void RknnEngine::cleanup() {
         ctx_ = 0;
     }
     output_attrs_.clear();
+    prealloc_out_bufs_.clear();
+    use_native_int8_outputs_ = false;
     model_data_.clear();
     in_w_ = in_h_ = in_c_ = 0;
     model_kind_ = ModelKind::kUnknown;

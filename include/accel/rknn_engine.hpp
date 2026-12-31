@@ -62,6 +62,8 @@ public:
 private:
     void decodeYoloV8(const std::vector<rknn_output>& outputs,
                       const LetterboxMeta& lb, InferResult& out) const;
+    void decodeYoloV8Int8(const std::vector<rknn_output>& outputs,
+                          const LetterboxMeta& lb, InferResult& out) const;
 
     Config cfg_;
     rknn_context ctx_ = 0;
@@ -73,6 +75,8 @@ private:
     uint32_t in_h_ = 0;
     uint32_t in_c_ = 0;
     ModelKind model_kind_ = ModelKind::kUnknown;
+    bool use_native_int8_outputs_ = false;
+    std::vector<std::vector<int8_t>> prealloc_out_bufs_;
     std::vector<uint8_t> model_data_;
 };
 
