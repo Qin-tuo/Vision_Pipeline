@@ -4,7 +4,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <poll.h>
+#include <string>
 #include <time.h>
 
 #include "display/drm_compositor.hpp"
@@ -32,6 +34,30 @@ uint64_t monotonicNowNs() {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
            static_cast<uint64_t>(ts.tv_nsec);
+}
+
+bool parseU64Arg(const char* text, uint64_t& out) {
+    if (!text || text[0] == '\0' || text[0] == '-') {
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long val = std::strtoull(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0') {
+        return false;
+    }
+    out = static_cast<uint64_t>(val);
+    return true;
+}
+
+void printUsage(const char* prog) {
+    std::cerr << "Usage: " << prog << " [options]\n"
+              << "  --mode <m1>        Run mode (only 'm1' is implemented right now)\n"
+              << "  --device <path>    DRM device path (default: /dev/dri/card0)\n"
+              << "  --width <px>       Requested display width (default: 1920)\n"
+              << "  --height <px>      Requested display height (default: 1080)\n"
+              << "  --duration <sec>   Run duration in seconds, 0=infinite (default: 0)\n"
+              << "  --help             Show this help message\n";
 }
 
 uint32_t bgColorForRow(uint32_t y, uint32_t height) {
@@ -76,29 +102,128 @@ void onPageFlip(int /*fd*/, unsigned int /*frame*/, unsigned int /*sec*/,
     ++state->window_flips;
 }
 
+// 基于 CLOCK_MONOTONIC 绝对截止时间等待一次 PageFlip 完成事件，避免 EINTR/假唤醒重置超时
+bool waitForPageFlip(vp::DrmCompositor& display, drmEventContext& evctx,
+                     FlipState& state, uint64_t timeout_ms, bool allow_sig_stop) {
+    struct pollfd pfd{};
+    pfd.fd = display.fd();
+    pfd.events = POLLIN;
+
+    const uint64_t deadline_ns = monotonicNowNs() + timeout_ms * 1000000ULL;
+    while (state.pending && !(allow_sig_stop && g_stop)) {
+        uint64_t now_ns = monotonicNowNs();
+        if (now_ns >= deadline_ns) {
+            std::cerr << "[M1] timeout waiting for page flip event\n";
+            return false;
+        }
+
+        uint64_t rem_ns = deadline_ns - now_ns;
+        int wait_ms = static_cast<int>((rem_ns + 999999ULL) / 1000000ULL);
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            std::cerr << "[M1] poll error: " << std::strerror(errno) << "\n";
+            return false;
+        }
+        if (pr == 0) {
+            std::cerr << "[M1] poll timeout waiting for page flip event\n";
+            return false;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            std::cerr << "[M1] DRM fd abnormal revents=0x" << std::hex << pfd.revents
+                      << std::dec << "\n";
+            return false;
+        }
+        if (pfd.revents & POLLIN) {
+            if (!display.handleEvent(evctx)) {
+                std::cerr << "[M1] handleEvent failed\n";
+                return false;
+            }
+        } else {
+            std::cerr << "[M1] unexpected poll revents=0x" << std::hex << pfd.revents
+                      << std::dec << "\n";
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::string mode = "m1";
+    std::string device = "/dev/dri/card0";
     uint64_t duration_sec = 0;  // 0 表示持续运行直到收到 Ctrl+C
-    uint32_t req_width = 1920;
-    uint32_t req_height = 1080;
+    uint64_t req_width = 1920;
+    uint64_t req_height = 1080;
 
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
-            duration_sec = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
-        } else if (std::strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
-            req_width = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (std::strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
-            req_height = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        const char* arg = argv[i];
+        if (std::strcmp(arg, "--help") == 0 || std::strcmp(arg, "-h") == 0) {
+            printUsage(argv[0]);
+            return 0;
+        } else if (std::strcmp(arg, "--mode") == 0) {
+            if (i + 1 >= argc) {
+                std::cerr << "[CLI] Missing value for --mode\n";
+                printUsage(argv[0]);
+                return 2;
+            }
+            mode = argv[++i];
+        } else if (std::strcmp(arg, "--device") == 0) {
+            if (i + 1 >= argc) {
+                std::cerr << "[CLI] Missing value for --device\n";
+                printUsage(argv[0]);
+                return 2;
+            }
+            device = argv[++i];
+        } else if (std::strcmp(arg, "--duration") == 0) {
+            if (i + 1 >= argc || !parseU64Arg(argv[++i], duration_sec)) {
+                std::cerr << "[CLI] Invalid value for --duration\n";
+                printUsage(argv[0]);
+                return 2;
+            }
+        } else if (std::strcmp(arg, "--width") == 0) {
+            if (i + 1 >= argc || !parseU64Arg(argv[++i], req_width) ||
+                req_width == 0 || req_width > std::numeric_limits<uint32_t>::max()) {
+                std::cerr << "[CLI] Invalid value for --width\n";
+                printUsage(argv[0]);
+                return 2;
+            }
+        } else if (std::strcmp(arg, "--height") == 0) {
+            if (i + 1 >= argc || !parseU64Arg(argv[++i], req_height) ||
+                req_height == 0 || req_height > std::numeric_limits<uint32_t>::max()) {
+                std::cerr << "[CLI] Invalid value for --height\n";
+                printUsage(argv[0]);
+                return 2;
+            }
+        } else {
+            std::cerr << "[CLI] Unknown option: " << arg << "\n";
+            printUsage(argv[0]);
+            return 2;
         }
+    }
+
+    if (mode != "m1") {
+        std::cerr << "[CLI] Unsupported or unimplemented mode: '" << mode
+                  << "' (currently implemented: m1)\n";
+        printUsage(argv[0]);
+        return 2;
     }
 
     installSignalHandlers();
 
     vp::DrmConfig drm_cfg;
-    drm_cfg.device = "/dev/dri/card0";
-    drm_cfg.width = req_width;
-    drm_cfg.height = req_height;
+    drm_cfg.device = device;
+    drm_cfg.width = static_cast<uint32_t>(req_width);
+    drm_cfg.height = static_cast<uint32_t>(req_height);
+
+    std::cout << "[M1] Starting mode=" << mode
+              << " dev=" << drm_cfg.device
+              << " req_mode=" << drm_cfg.width << "x" << drm_cfg.height
+              << " fmt=XRGB8888"
+              << " duration=" << duration_sec << "s\n";
 
     vp::DrmCompositor display(drm_cfg);
     if (!display.init()) {
@@ -124,7 +249,6 @@ int main(int argc, char** argv) {
     fillBackground(bufs[0]);
     fillBackground(bufs[1]);
 
-    // 记录每个缓冲区上一次画竖条的位置，局部擦除避免整帧重写
     uint32_t last_bar_x[2] = { 0, 0 };
     bool has_bar[2] = { false, false };
 
@@ -146,17 +270,15 @@ int main(int argc, char** argv) {
     evctx.page_flip_handler = onPageFlip;
 
     FlipState state;
-    struct pollfd pfd{};
-    pfd.fd = display.fd();
-    pfd.events = POLLIN;
-
+    bool had_error = false;
     const uint64_t start_ns = monotonicNowNs();
     uint64_t last_report_ns = start_ns;
+
     std::cout << "[M1] Running Atomic double-buffer PageFlip"
               << (duration_sec ? (" for " + std::to_string(duration_sec) + "s") : " (Ctrl+C to exit)")
               << "...\n";
 
-    while (!g_stop) {
+    while (!g_stop && !had_error) {
         if (duration_sec > 0 &&
             (monotonicNowNs() - start_ns) >= duration_sec * 1000000000ULL) {
             break;
@@ -175,32 +297,22 @@ int main(int argc, char** argv) {
         state.pending = true;
         if (!display.commitPageFlip(bufs[back].fb_id, &state)) {
             state.pending = false;
+            had_error = true;
             break;
         }
 
-        // 3. 等待本次 VSync 翻页完成事件，确保前台旧缓冲脱离扫描后再复用
-        while (state.pending && !g_stop) {
-            int pr = poll(&pfd, 1, 1000);
-            if (pr < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                std::cerr << "[M1] poll error: " << std::strerror(errno) << "\n";
-                g_stop = 1;
-                break;
-            }
-            if (pr == 0) {
-                std::cerr << "[M1] poll timeout waiting for page flip event\n";
-                g_stop = 1;
-                break;
-            }
-            if (pfd.revents & POLLIN) {
-                display.handleEvent(evctx);
-            }
+        // 3. 使用绝对截止时间等待 VSync 翻页完成事件
+        if (!waitForPageFlip(display, evctx, state, 1000, /*allow_sig_stop=*/true)) {
+            had_error = true;
+            break;
         }
 
-        // 4. 翻页完成：交换前后台缓冲角色
-        std::swap(front, back);
+        // 4. 仅在本次翻页确认完成时交换前后台缓冲角色
+        if (!state.pending) {
+            std::swap(front, back);
+        } else {
+            break;  // 因用户停止信号提前跳出等待，留给退出排空步骤处理
+        }
 
         uint64_t now_ns = monotonicNowNs();
         uint64_t elapsed_ns = now_ns - last_report_ns;
@@ -213,17 +325,23 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 退出前排空在途翻页事件，防止提前销毁硬件正在扫描的 FB
-    while (state.pending) {
-        if (poll(&pfd, 1, 500) > 0 && (pfd.revents & POLLIN)) {
-            display.handleEvent(evctx);
-        } else {
-            break;
+    // 正常退出时排空在途翻页事件（500ms 绝对截止时间），避免提前销毁硬件仍在扫描的 FB
+    if (!had_error && state.pending) {
+        if (!waitForPageFlip(display, evctx, state, 500, /*allow_sig_stop=*/false)) {
+            had_error = true;
+        } else if (!state.pending) {
+            std::swap(front, back);
         }
     }
 
-    std::cout << "[M1] Exiting cleanly, total_flips=" << state.total_flips << "\n";
     display.destroyDumbBuffer(bufs[0]);
     display.destroyDumbBuffer(bufs[1]);
+
+    if (had_error) {
+        std::cerr << "[M1] Exiting with error, total_flips=" << state.total_flips << "\n";
+        return 1;
+    }
+
+    std::cout << "[M1] Exiting cleanly, total_flips=" << state.total_flips << "\n";
     return 0;
 }
