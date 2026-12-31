@@ -35,6 +35,7 @@ struct OsdHudInfo {
     uint32_t disp_h = 0;
     uint32_t rotate_deg = 0;
     std::string flip_mode = "none";
+    std::string extra_line;  // 可选第 3 行（M4 同步状态 / M5 AI 识别结果 / M6 编码推流）
 };
 
 /**

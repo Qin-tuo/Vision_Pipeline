@@ -1,6 +1,9 @@
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <csignal>
+#include <memory>
+#include <thread>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -16,10 +19,13 @@
 #include <drm_fourcc.h>
 #include <linux/videodev2.h>
 
+#include "capture/mock_camera.hpp"
 #include "capture/v4l2_camera.hpp"
+#include "core/leaky_queue.hpp"
 #include "core/metrics.hpp"
 #include "display/drm_compositor.hpp"
 #include "display/osd_renderer.hpp"
+#include "sync/frame_syncer.hpp"
 
 namespace {
 
@@ -80,11 +86,19 @@ struct AppOptions {
     uint32_t osd_hz = 10;
     bool osd_demo_box = true;
     bool osd_demo_flag_set = false;
+    // M4 multicam options
+    uint32_t cams = 3;
+    uint32_t max_skew_ms = 25;
+    uint32_t assembly_timeout_ms = 60;
+    uint32_t disconnect_timeout_ms = 300;
+    uint32_t mock_drop_cam = 0;  // 0=none, 1..3
+    double mock_drop_at = 2.0;
+    double mock_drop_len = 2.0;
 };
 
 void printUsage(const char* prog) {
     std::cerr << "Usage: " << prog << " [options]\n"
-              << "  --mode <m1|copy|zerocopy>        Run mode (default: m1)\n"
+              << "  --mode <m1|copy|zerocopy|multicam> Run mode (default: m1)\n"
               << "  --device <path>                  DRM device (default: /dev/dri/card0)\n"
               << "  --v4l2-dev <path>                V4L2 device (default: /dev/video33)\n"
               << "  --width <px>                     Display width (default: 1920)\n"
@@ -100,6 +114,13 @@ void printUsage(const char* prog) {
               << "  --osd                            Enable M3 dual-plane ARGB8888 hardware OSD\n"
               << "  --osd-hz <1..60>                 OSD refresh rate in Hz (default: 10)\n"
               << "  --no-osd-demo-box                Hide animated demo target box on OSD\n"
+              << "  --cams <2..4>                    Camera count in multicam mode (default: 3)\n"
+              << "  --max-skew-ms <1..500>           FrameSyncer max skew ms (default: 25)\n"
+              << "  --assembly-timeout-ms <10..2000> Assembly timeout ms (default: 60)\n"
+              << "  --disconnect-timeout-ms <50..5000> Disconnect timeout ms (default: 300)\n"
+              << "  --mock-drop-cam <1..3>           Inject disconnect on mock cam (default: 0)\n"
+              << "  --mock-drop-at <sec>             Disconnect start time (default: 2)\n"
+              << "  --mock-drop-len <sec>            Disconnect duration (default: 2)\n"
               << "  --duration <sec>                 Run duration in seconds, 0=infinite\n"
               << "  --help                           Show this help message\n";
 }
@@ -911,6 +932,365 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
     return 0;
 }
 
+// ==================== M4 模式（多摄并发 + FrameSyncer 滑窗同步） ====================
+
+int runMultiCamPipeline(const AppOptions& opts) {
+    const char* tag = "M4-MULTICAM";
+    if (opts.mock_drop_cam >= opts.cams) {
+        std::cerr << "[CLI] --mock-drop-cam must be < --cams (" << opts.cams << ")\n";
+        return 2;
+    }
+
+    vp::V4l2Camera::Config cam0_cfg;
+    cam0_cfg.cam_id = 0;
+    cam0_cfg.stream_id = 0;
+    cam0_cfg.device = opts.v4l2_dev;
+    cam0_cfg.width = opts.cam_w;
+    cam0_cfg.height = opts.cam_h;
+    cam0_cfg.fourcc = V4L2_PIX_FMT_NV12;
+    cam0_cfg.buffer_count = opts.buffers;
+    cam0_cfg.export_dmabuf = true;
+    cam0_cfg.mmap_buffers = false;
+    bool hflip = (opts.rotate_deg == 180);
+    bool vflip = (opts.rotate_deg == 180);
+    if (opts.flip_mode == "h" || opts.flip_mode == "hv") hflip = !hflip;
+    if (opts.flip_mode == "v" || opts.flip_mode == "hv") vflip = !vflip;
+    cam0_cfg.sensor_subdev = opts.sensor_subdev;
+    cam0_cfg.hflip = hflip;
+    cam0_cfg.vflip = vflip;
+    cam0_cfg.transform_requested = (opts.rotate_deg != 0 || opts.flip_mode != "none" ||
+                                    !opts.sensor_subdev.empty());
+
+    vp::V4l2Camera cam0(cam0_cfg);
+    if (!cam0.init()) {
+        return 1;
+    }
+
+    // 相位偏移覆盖 3x30fps 最坏 0/11/22ms 情况
+    static constexpr uint32_t kPhasesMs[4] = {0, 11, 22, 5};
+    std::vector<std::unique_ptr<vp::MockCameraSource>> mocks;
+    for (uint32_t i = 1; i < opts.cams; ++i) {
+        vp::MockCameraSource::Config mc;
+        mc.cam_id = i;
+        mc.width = cam0.width();
+        mc.height = cam0.height();
+        mc.fps = 30;
+        mc.phase_offset_ms = kPhasesMs[i % 4];
+        if (opts.mock_drop_cam == i) {
+            mc.drop_start_sec = opts.mock_drop_at;
+            mc.drop_duration_sec = opts.mock_drop_len;
+        }
+        auto ptr = std::make_unique<vp::MockCameraSource>(mc);
+        if (!ptr->init()) {
+            return 1;
+        }
+        mocks.push_back(std::move(ptr));
+    }
+
+    vp::ColorRange eff_range = opts.color_range;
+    if (eff_range == vp::ColorRange::kAuto) {
+        eff_range = (cam0.quantization() == V4L2_QUANTIZATION_FULL_RANGE)
+                        ? vp::ColorRange::kFull
+                        : vp::ColorRange::kLimited;
+    }
+
+    const bool use_osd = true;
+    vp::DrmConfig drm_cfg;
+    drm_cfg.device = opts.drm_dev;
+    drm_cfg.width = opts.disp_w;
+    drm_cfg.height = opts.disp_h;
+    drm_cfg.refresh_hz = 60;
+    drm_cfg.required_format = DRM_FORMAT_NV12;
+    drm_cfg.color_range = eff_range;
+    drm_cfg.color_encoding = opts.color_encoding;
+    drm_cfg.enable_overlay = use_osd;
+    drm_cfg.overlay_format = DRM_FORMAT_ARGB8888;
+
+    vp::DrmCompositor display(drm_cfg);
+    if (!display.init()) {
+        return 1;
+    }
+
+    for (auto& slot : cam0.slots()) {
+        if (!display.importDmabuf(slot)) {
+            for (auto& s : cam0.slots()) display.releaseDmabuf(s);
+            return 1;
+        }
+    }
+
+    vp::DumbBuffer osd_bufs[2];
+    if (!display.createArgbDumbBuffer(display.width(), display.height(), osd_bufs[0]) ||
+        !display.createArgbDumbBuffer(display.width(), display.height(), osd_bufs[1])) {
+        display.destroyDumbBuffer(osd_bufs[0]);
+        display.destroyDumbBuffer(osd_bufs[1]);
+        for (auto& s : cam0.slots()) display.releaseDmabuf(s);
+        return 1;
+    }
+
+    if (!cam0.start()) {
+        display.destroyDumbBuffer(osd_bufs[0]);
+        display.destroyDumbBuffer(osd_bufs[1]);
+        for (auto& s : cam0.slots()) display.releaseDmabuf(s);
+        return 1;
+    }
+    for (auto& m : mocks) {
+        if (!m->start()) {
+            for (auto& x : mocks) x->stop();
+            cam0.stop();
+            display.destroyDumbBuffer(osd_bufs[0]);
+            display.destroyDumbBuffer(osd_bufs[1]);
+            for (auto& s : cam0.slots()) display.releaseDmabuf(s);
+            return 1;
+        }
+    }
+
+    vp::FrameSyncer::Config scfg;
+    scfg.camera_count = opts.cams;
+    scfg.max_skew_ms = opts.max_skew_ms;
+    scfg.assembly_timeout_ms = opts.assembly_timeout_ms;
+    scfg.disconnect_timeout_ms = opts.disconnect_timeout_ms;
+    vp::FrameSyncer syncer(scfg);
+    vp::LeakyQueue<vp::FrameSet> set_queue(2);
+    syncer.setCallback([&set_queue](vp::FrameSet fs) {
+        set_queue.push(std::move(fs));
+    });
+
+    const uint64_t start_ns = monotonicNowNs();
+    syncer.resetStart(start_ns);
+    std::atomic<bool> stop_threads{false};
+    vp::Metrics metrics;
+    metrics.start(start_ns);
+
+    std::cout << "[" << tag << "] Starting cams=" << opts.cams
+              << " max_skew_ms=" << opts.max_skew_ms
+              << " asm_to=" << opts.assembly_timeout_ms << "ms"
+              << " disc_to=" << opts.disconnect_timeout_ms << "ms"
+              << " drop_cam=" << opts.mock_drop_cam
+              << " duration=" << opts.duration_sec << "s\n";
+
+    // Cam0 真实采集线程
+    std::thread cam0_thread([&]() {
+        struct pollfd pfd{cam0.fd(), POLLIN, 0};
+        while (!stop_threads.load(std::memory_order_relaxed) && !g_stop) {
+            cam0.reclaimReturnedBuffers();
+            int pr = poll(&pfd, 1, 20);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (pr > 0 && (pfd.revents & POLLIN)) {
+                vp::VideoFramePtr frame = cam0.dequeue();
+                if (frame) {
+                    metrics.onCapture(frame->sequence, cam0.inFlight());
+                    syncer.pushFrame(std::move(frame));
+                }
+            }
+            cam0.reclaimReturnedBuffers();
+        }
+        cam0.reclaimReturnedBuffers();
+    });
+
+    // Mock 摄像头采集线程
+    std::vector<std::thread> mock_threads;
+    for (auto& m : mocks) {
+        vp::MockCameraSource* mp = m.get();
+        mock_threads.emplace_back([&, mp]() {
+            struct pollfd pfd{mp->fd(), POLLIN, 0};
+            while (!stop_threads.load(std::memory_order_relaxed) && !g_stop) {
+                int pr = poll(&pfd, 1, 20);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (pr > 0 && (pfd.revents & POLLIN)) {
+                    vp::VideoFramePtr frame = mp->dequeue();
+                    if (frame) {
+                        syncer.pushFrame(std::move(frame));
+                    }
+                }
+            }
+        });
+    }
+
+    vp::OsdRenderer osd_renderer(2);
+    vp::Rect src_rect{0, 0, cam0.width(), cam0.height()};
+    vp::Rect dst_rect{0, 0, display.width(), display.height()};
+    vp::Rect osd_rect{0, 0, display.width(), display.height()};
+
+    drmEventContext evctx{};
+    evctx.version = DRM_EVENT_CONTEXT_VERSION;
+    evctx.page_flip_handler = onCamPageFlip;
+
+    CamPipelineState st;
+    st.zerocopy = true;
+    st.enable_osd = true;
+    st.metrics = &metrics;
+
+    uint64_t last_osd_ns = 0;
+    uint64_t last_win_ns = start_ns;
+    uint64_t win_osd_flips = 0;
+    double cur_osd_fps = 0.0;
+    bool had_error = false;
+    struct pollfd drm_pfd{display.fd(), POLLIN, 0};
+
+    while (!g_stop && !had_error) {
+        uint64_t now_ns = monotonicNowNs();
+        if (opts.duration_sec > 0 && (now_ns - start_ns) >= opts.duration_sec * 1000000000ULL) {
+            break;
+        }
+        syncer.tick(now_ns);
+
+        if (st.flip_pending) {
+            int pr = poll(&drm_pfd, 1, 10);
+            if (pr > 0 && (drm_pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                had_error = true;
+                break;
+            }
+            if (pr > 0 && (drm_pfd.revents & POLLIN) && !display.handleEvent(evctx)) {
+                had_error = true;
+                break;
+            }
+        }
+
+        vp::FrameSet fs;
+        if (!st.flip_pending && set_queue.tryPop(fs)) {
+            vp::VideoFramePtr cam0_frame;
+            for (auto& f : fs.frames) {
+                if (f && f->cam_id == 0) {
+                    cam0_frame = std::move(f);
+                    break;
+                }
+            }
+            if (cam0_frame) {
+                uint32_t fb_id = cam0_frame->fb_id;
+                uint64_t cur_ns = monotonicNowNs();
+                bool draw_osd = (!st.modeset_done) ||
+                                ((cur_ns - last_osd_ns) >= (1000000000ULL / opts.osd_hz));
+                uint32_t ovl_fb = 0;
+                if (draw_osd) {
+                    auto ss = syncer.stats();
+                    auto hud = buildHudInfo(tag, opts, cam0, display,
+                                            metrics.latestSnapshot(), cur_osd_fps);
+                    char line3[160];
+                    std::snprintf(line3, sizeof(line3),
+                                  "SYNC:%llu DEGR:%llu SKEW:%llu/%lluUS MASK:0X%X DISC:%llu REC:%llu",
+                                  static_cast<unsigned long long>(ss.synced_sets),
+                                  static_cast<unsigned long long>(ss.degraded_sets),
+                                  static_cast<unsigned long long>(ss.last_skew_us),
+                                  static_cast<unsigned long long>(ss.max_skew_us),
+                                  ss.online_mask,
+                                  static_cast<unsigned long long>(ss.disconnect_events),
+                                  static_cast<unsigned long long>(ss.recovery_events));
+                    hud.extra_line = line3;
+                    int osd_slot = st.modeset_done ? st.back_osd : st.front_osd;
+                    osd_renderer.renderFrame(osd_bufs[osd_slot], static_cast<size_t>(osd_slot),
+                                             hud, {}, true);
+                    ovl_fb = osd_bufs[osd_slot].fb_id;
+                    last_osd_ns = cur_ns;
+                }
+
+                if (!st.modeset_done) {
+                    if (!display.commitModeset(fb_id, src_rect, dst_rect, eff_range,
+                                               opts.color_encoding, ovl_fb,
+                                               &osd_rect, &osd_rect)) {
+                        had_error = true;
+                        break;
+                    }
+                    st.modeset_done = true;
+                    uint64_t dq_ns = cam0_frame->dq_mono_ns;
+                    st.has_presented_seq = true;
+                    st.last_presented_seq = cam0_frame->sequence;
+                    st.on_screen_frame = std::move(cam0_frame);
+                    metrics.onFlipComplete((monotonicNowNs() - dq_ns) / 1000ULL, true);
+                    ++win_osd_flips;
+                } else {
+                    st.flip_pending = true;
+                    st.pending_video_swap = true;
+                    st.pending_osd_swap = (ovl_fb != 0);
+                    st.pending_dq_ns = cam0_frame->dq_mono_ns;
+                    st.pending_seq = cam0_frame->sequence;
+                    st.pending_frame = std::move(cam0_frame);
+                    if (!display.commitPageFlipPlanes(fb_id, ovl_fb, &st)) {
+                        st.flip_pending = false;
+                        st.pending_video_swap = false;
+                        st.pending_osd_swap = false;
+                        st.pending_frame.reset();
+                        had_error = true;
+                        break;
+                    }
+                    if (ovl_fb != 0) ++win_osd_flips;
+                }
+            }
+        } else if (!st.flip_pending) {
+            usleep(2000);
+        }
+
+        uint64_t rep_ns = monotonicNowNs();
+        if ((rep_ns - last_win_ns) >= 1000000000ULL) {
+            auto ss = syncer.stats();
+            double sec = static_cast<double>(rep_ns - last_win_ns) / 1e9;
+            cur_osd_fps = static_cast<double>(win_osd_flips) / sec;
+            std::ostringstream oss;
+            oss << " sync=" << ss.synced_sets
+                << " degr=" << ss.degraded_sets
+                << " last_skew_us=" << ss.last_skew_us
+                << " max_skew_us=" << ss.max_skew_us
+                << " online=0x" << std::hex << ss.online_mask << std::dec
+                << " disc=" << ss.disconnect_events
+                << " rec=" << ss.recovery_events
+                << " q_drop=" << set_queue.droppedCount();
+            if (metrics.maybeReportWindow(rep_ns, tag, oss.str())) {
+                win_osd_flips = 0;
+                last_win_ns = rep_ns;
+            }
+        }
+    }
+
+    stop_threads.store(true, std::memory_order_relaxed);
+    set_queue.stop(/*drop_pending=*/true);
+    for (auto& t : mock_threads) t.join();
+    cam0_thread.join();
+
+    if (!had_error && st.flip_pending) {
+        uint64_t deadline = monotonicNowNs() + 500000000ULL;
+        while (st.flip_pending && monotonicNowNs() < deadline) {
+            int pr = poll(&drm_pfd, 1, 20);
+            if (pr > 0 && (drm_pfd.revents & POLLIN)) {
+                if (!display.handleEvent(evctx)) break;
+            }
+        }
+    }
+
+    auto ss = syncer.stats();
+    std::ostringstream soss;
+    soss << " sync_sets=" << ss.synced_sets
+         << " degraded_sets=" << ss.degraded_sets
+         << " stale_dropped=" << ss.dropped_stale_frames
+         << " max_skew_us=" << ss.max_skew_us
+         << " online=0x" << std::hex << ss.online_mask << std::dec
+         << " disc_events=" << ss.disconnect_events
+         << " rec_events=" << ss.recovery_events
+         << " q_drop=" << set_queue.droppedCount();
+    metrics.printSummary(monotonicNowNs(), tag, soss.str());
+
+    display.disablePlane();
+    st.pending_frame.reset();
+    st.on_screen_frame.reset();
+    for (auto& m : mocks) m->cleanup();
+    display.destroyDumbBuffer(osd_bufs[0]);
+    display.destroyDumbBuffer(osd_bufs[1]);
+    for (auto& s : cam0.slots()) display.releaseDmabuf(s);
+    cam0.cleanup();
+    display.cleanup();
+
+    if (had_error) {
+        std::cerr << "[" << tag << "] Exiting with error\n";
+        return 1;
+    }
+    std::cout << "[" << tag << "] Exiting cleanly\n";
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1019,6 +1399,48 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(arg, "--no-osd-demo-box") == 0) {
             opts.osd_demo_box = false;
             opts.osd_demo_flag_set = true;
+        } else if (std::strcmp(arg, "--cams") == 0 && i + 1 < argc) {
+            if (!parseU64Arg(argv[++i], num) || num < 2 || num > 4) {
+                std::cerr << "[CLI] Invalid --cams (supported: 2..4)\n";
+                return 2;
+            }
+            opts.cams = static_cast<uint32_t>(num);
+        } else if (std::strcmp(arg, "--max-skew-ms") == 0 && i + 1 < argc) {
+            if (!parseU64Arg(argv[++i], num) || num < 1 || num > 500) {
+                std::cerr << "[CLI] Invalid --max-skew-ms (supported: 1..500)\n";
+                return 2;
+            }
+            opts.max_skew_ms = static_cast<uint32_t>(num);
+        } else if (std::strcmp(arg, "--assembly-timeout-ms") == 0 && i + 1 < argc) {
+            if (!parseU64Arg(argv[++i], num) || num < 10 || num > 2000) {
+                std::cerr << "[CLI] Invalid --assembly-timeout-ms (supported: 10..2000)\n";
+                return 2;
+            }
+            opts.assembly_timeout_ms = static_cast<uint32_t>(num);
+        } else if (std::strcmp(arg, "--disconnect-timeout-ms") == 0 && i + 1 < argc) {
+            if (!parseU64Arg(argv[++i], num) || num < 50 || num > 5000) {
+                std::cerr << "[CLI] Invalid --disconnect-timeout-ms (supported: 50..5000)\n";
+                return 2;
+            }
+            opts.disconnect_timeout_ms = static_cast<uint32_t>(num);
+        } else if (std::strcmp(arg, "--mock-drop-cam") == 0 && i + 1 < argc) {
+            if (!parseU64Arg(argv[++i], num) || num > 3) {
+                std::cerr << "[CLI] Invalid --mock-drop-cam (supported: 0..3)\n";
+                return 2;
+            }
+            opts.mock_drop_cam = static_cast<uint32_t>(num);
+        } else if (std::strcmp(arg, "--mock-drop-at") == 0 && i + 1 < argc) {
+            if (!parseU64Arg(argv[++i], num)) {
+                std::cerr << "[CLI] Invalid --mock-drop-at\n";
+                return 2;
+            }
+            opts.mock_drop_at = static_cast<double>(num);
+        } else if (std::strcmp(arg, "--mock-drop-len") == 0 && i + 1 < argc) {
+            if (!parseU64Arg(argv[++i], num)) {
+                std::cerr << "[CLI] Invalid --mock-drop-len\n";
+                return 2;
+            }
+            opts.mock_drop_len = static_cast<double>(num);
         } else {
             std::cerr << "[CLI] Unknown or invalid option: " << arg << "\n";
             printUsage(argv[0]);
@@ -1043,6 +1465,8 @@ int main(int argc, char** argv) {
         return runCameraPipeline(opts, /*zerocopy=*/false);
     } else if (opts.mode == "zerocopy") {
         return runCameraPipeline(opts, /*zerocopy=*/true);
+    } else if (opts.mode == "multicam") {
+        return runMultiCamPipeline(opts);
     }
 
     std::cerr << "[CLI] Unsupported mode: '" << opts.mode << "'\n";

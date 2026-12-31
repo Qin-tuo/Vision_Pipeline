@@ -247,7 +247,8 @@ uint64_t OsdRenderer::renderFrame(DumbBuffer& buf, size_t slot_idx, const OsdHud
     const int32_t bar_x = pad;
     const int32_t bar_y = pad;
     const int32_t bar_w = static_cast<int32_t>(buf.width) - pad * 2;
-    const int32_t bar_h = 60;
+    const bool has_extra = !hud.extra_line.empty();
+    const int32_t bar_h = has_extra ? 84 : 60;
     if (bar_w > 64) {
         drawFilledRect(buf, bar_x, bar_y, bar_w, bar_h, 0xB80F172Au);
         drawRectOutline(buf, bar_x, bar_y, bar_w, bar_h, 2, 0xE638BDF8u);
@@ -268,6 +269,9 @@ uint64_t OsdRenderer::renderFrame(DumbBuffer& buf, size_t slot_idx, const OsdHud
 
         drawText(buf, bar_x + 14, bar_y + 10, line1, 2, 0xFFF8FAFCu);
         drawText(buf, bar_x + 14, bar_y + 34, line2, 2, 0xFF7DD3FCu);
+        if (has_extra) {
+            drawText(buf, bar_x + 14, bar_y + 58, hud.extra_line, 2, 0xFF86EFACu);
+        }
         recordDirty(sidx, buf, bar_x, bar_y, bar_w, bar_h);
     }
 

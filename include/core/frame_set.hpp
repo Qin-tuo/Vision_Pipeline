@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "core/video_frame.hpp"
@@ -11,6 +12,9 @@ namespace vp {
 struct FrameSet {
     uint64_t ref_pts_ns = 0;          // 本组参考时间戳（纳秒）
     uint64_t max_skew_ns = 0;         // 组内最晚帧与最早帧的时间偏差
+    uint32_t expected_cameras = 0;    // 期望总路数
+    uint32_t online_mask = 0;         // 当前在线摄像头 bitmask
+    bool degraded = false;            // true 表示有离线/超时路，本组为降级输出
     std::vector<VideoFramePtr> frames;
 };
 
@@ -26,9 +30,16 @@ struct DetectionBox {
 /** 异步 AI 模型输出（仅回传轻量元数据与源帧时间戳，不阻塞显示帧率）。 */
 struct InferResult {
     uint32_t cam_id = 0;
+    uint64_t generation = 0;
     uint64_t sequence = 0;
     uint64_t pts_ns = 0;
+    uint32_t rga_time_us = 0;
     uint32_t infer_time_us = 0;
+    float lb_scale = 1.0f;
+    int32_t lb_pad_x = 0;
+    int32_t lb_pad_y = 0;
+    std::string top_label;
+    float top_score = 0.0f;
     std::vector<DetectionBox> boxes;
 };
 

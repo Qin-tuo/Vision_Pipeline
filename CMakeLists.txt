@@ -12,7 +12,9 @@ find_package(Threads REQUIRED)
 
 add_executable(vision_app
     src/main.cpp
+    src/capture/mock_camera.cpp
     src/capture/v4l2_camera.cpp
+    src/sync/frame_syncer.cpp
     src/display/drm_compositor.cpp
     src/display/osd_renderer.cpp
 )
