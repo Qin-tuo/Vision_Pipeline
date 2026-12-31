@@ -5,3 +5,5 @@ build/
 .vscode/
 .cache/
 compile_commands.json
+models/*.rknn
+third_party/rknn/lib/*.so*

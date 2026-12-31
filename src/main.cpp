@@ -53,8 +53,45 @@ void installSignalHandlers() {
     std::signal(SIGPIPE, SIG_IGN);
 }
 
-// 在编码器私有 NV12 缓冲副本上烧录轻量绿色状态条/演示边框（严禁触碰共享 V4L2 NV12）
-void burnPrivateNv12Marker(vp::DumbBuffer& priv_nv12, uint64_t frame_seq) {
+void drawNv12RectBorder(vp::DumbBuffer& buf, int x0, int y0, int x1, int y1,
+                        int thickness, uint8_t y_val, uint8_t u_val, uint8_t v_val) {
+    int bw = static_cast<int>(buf.width);
+    int bh = static_cast<int>(buf.height);
+    x0 = std::clamp(x0, 0, bw - 2) & ~1;
+    y0 = std::clamp(y0, 0, bh - 2) & ~1;
+    x1 = std::clamp(x1, x0 + 2, bw) & ~1;
+    y1 = std::clamp(y1, y0 + 2, bh) & ~1;
+    int t = std::max(2, thickness & ~1);
+
+    uint8_t* y_plane = buf.map;
+    uint8_t* uv_plane = buf.map + static_cast<size_t>(buf.pitch) * buf.height;
+    auto fill_span = [&](int rx0, int ry0, int rx1, int ry1) {
+        rx0 = std::clamp(rx0, 0, bw) & ~1;
+        ry0 = std::clamp(ry0, 0, bh) & ~1;
+        rx1 = std::clamp(rx1, rx0, bw) & ~1;
+        ry1 = std::clamp(ry1, ry0, bh) & ~1;
+        int w = rx1 - rx0;
+        if (w <= 0 || ry1 <= ry0) return;
+        for (int y = ry0; y < ry1; ++y) {
+            std::memset(y_plane + static_cast<size_t>(y) * buf.pitch + rx0, y_val, w);
+            if ((y & 1) == 0) {
+                uint8_t* uv = uv_plane + static_cast<size_t>(y / 2) * buf.pitch + rx0;
+                for (int i = 0; i < w; i += 2) {
+                    uv[i] = u_val;
+                    uv[i + 1] = v_val;
+                }
+            }
+        }
+    };
+    fill_span(x0, y0, x1, y0 + t);
+    fill_span(x0, y1 - t, x1, y1);
+    fill_span(x0, y0, x0 + t, y1);
+    fill_span(x1 - t, y0, x1, y1);
+}
+
+// 在编码器私有 NV12 缓冲副本上烧录状态条与真实 AI 检测框（严禁触碰共享 V4L2 NV12）
+void burnPrivateNv12Marker(vp::DumbBuffer& priv_nv12, uint64_t frame_seq,
+                           const std::vector<vp::DetectionBox>& boxes) {
     if (!priv_nv12.map || priv_nv12.width < 320 || priv_nv12.height < 120) {
         return;
     }
@@ -69,16 +106,67 @@ void burnPrivateNv12Marker(vp::DumbBuffer& priv_nv12, uint64_t frame_seq) {
         if ((y & 1) == 0) {
             uint8_t* uv = uv_plane + static_cast<size_t>(y / 2) * priv_nv12.pitch + x0;
             for (int i = 0; i < w; i += 2) {
-                uv[i] = 60;      // U
-                uv[i + 1] = 100; // V -> 亮绿标记条
+                uv[i] = 60;
+                uv[i + 1] = 100;
             }
         }
     }
-    // 动态进度游标指示实时编码帧号
     int cursor_x = x0 + static_cast<int>((frame_seq * 4) % (w - 16));
     for (int y = y0 + 4; y < y0 + h - 4; ++y) {
         std::memset(y_plane + static_cast<size_t>(y) * priv_nv12.pitch + cursor_x, 255, 16);
     }
+
+    static constexpr uint8_t kPaletteYuv[6][3] = {
+        {170, 80, 60},   // green
+        {190, 175, 40},  // cyan
+        {210, 40, 150},  // amber
+        {120, 120, 220}, // rose
+        {140, 200, 170}, // violet
+        {200, 60, 180},  // orange
+    };
+    for (const auto& b : boxes) {
+        const auto& c = kPaletteYuv[static_cast<size_t>(std::max(0, b.class_id)) % 6];
+        drawNv12RectBorder(priv_nv12,
+                           static_cast<int>(b.x1), static_cast<int>(b.y1),
+                           static_cast<int>(b.x2), static_cast<int>(b.y2),
+                           4, c[0], c[1], c[2]);
+    }
+}
+
+std::vector<vp::OsdBox> buildAiOsdBoxes(const std::vector<vp::DetectionBox>& dets,
+                                       uint32_t cam_w, uint32_t cam_h,
+                                       const vp::Rect& dst_rect) {
+    static constexpr uint32_t kColors[8] = {
+        0xEE22C55Eu, 0xEE22D3EEu, 0xEEF59E0Bu, 0xEEF43F5Eu,
+        0xEEA855F7u, 0xEE38BDF8u, 0xEE84CC16u, 0xEEFB923Cu,
+    };
+    std::vector<vp::OsdBox> out;
+    if (cam_w == 0 || cam_h == 0) {
+        return out;
+    }
+    const float sx = static_cast<float>(dst_rect.w) / static_cast<float>(cam_w);
+    const float sy = static_cast<float>(dst_rect.h) / static_cast<float>(cam_h);
+    out.reserve(dets.size());
+    for (const auto& d : dets) {
+        int32_t x1 = static_cast<int32_t>(dst_rect.x) + static_cast<int32_t>(d.x1 * sx);
+        int32_t y1 = static_cast<int32_t>(dst_rect.y) + static_cast<int32_t>(d.y1 * sy);
+        int32_t x2 = static_cast<int32_t>(dst_rect.x) + static_cast<int32_t>(d.x2 * sx);
+        int32_t y2 = static_cast<int32_t>(dst_rect.y) + static_cast<int32_t>(d.y2 * sy);
+        if (x2 - x1 < 8 || y2 - y1 < 8) {
+            continue;
+        }
+        vp::OsdBox ob;
+        ob.x = x1;
+        ob.y = y1;
+        ob.w = x2 - x1;
+        ob.h = y2 - y1;
+        ob.argb = kColors[static_cast<size_t>(std::max(0, d.class_id)) % 8];
+        char lbl[64];
+        std::snprintf(lbl, sizeof(lbl), "%s %.2f", d.label.c_str(), d.score);
+        ob.label = lbl;
+        out.push_back(std::move(ob));
+    }
+    return out;
 }
 
 uint64_t monotonicNowNs() {
@@ -148,6 +236,8 @@ struct AppOptions {
     // M5 RGA + RKNN options
     std::string rknn_model;
     vp::NpuCoreMode npu_core = vp::NpuCoreMode::kAuto;
+    float conf_threshold = 0.30f;
+    float nms_threshold = 0.45f;
     // M6 MPP + RTSP/WebRTC + Eth options
     std::string encode_codec = "none";  // none | h264 | h265 | mjpeg
     uint32_t bitrate_kbps = 4000;
@@ -173,6 +263,8 @@ void printUsage(const char* prog) {
               << "  --rotate <0|90|180|270>          0/180 via sensor, 90/270 via RGA 2D hardware\n"
               << "  --rknn-model <path>              Enable M5 async RGA+RKNN zero-copy inference\n"
               << "  --npu-core <auto|0|1|01>         RKNN NPU core mask (default: auto)\n"
+              << "  --conf <0.05..0.95>              YOLO confidence threshold (default: 0.30)\n"
+              << "  --nms <0.10..0.90>               YOLO NMS IoU threshold (default: 0.45)\n"
               << "  --encode <none|h264|h265|mjpeg>  Enable M6 MPP hardware encoder\n"
               << "  --bitrate-kbps <100..50000>      MPP CBR bitrate kbps (default: 4000)\n"
               << "  --encode-osd                     Burn marker onto RGA-copied private NV12 buffer\n"
@@ -726,6 +818,8 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
         vp::RknnEngine::Config rc;
         rc.model_path = opts.rknn_model;
         rc.core_mode = opts.npu_core;
+        rc.conf_threshold = opts.conf_threshold;
+        rc.nms_threshold = opts.nms_threshold;
         rknn = std::make_unique<vp::RknnEngine>(rc);
         if (!rknn->init()) {
             release_all_buffers();
@@ -917,7 +1011,12 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
                                       enc_priv_fd, enc_priv_buf.pitch, nullptr)) {
                         continue;
                     }
-                    burnPrivateNv12Marker(enc_priv_buf, ef->sequence);
+                    std::vector<vp::DetectionBox> enc_boxes;
+                    if (rknn && rknn->modelKind() == vp::ModelKind::kYoloV8) {
+                        std::lock_guard<std::mutex> lk(ai_res_mutex);
+                        enc_boxes = latest_ai.boxes;
+                    }
+                    burnPrivateNv12Marker(enc_priv_buf, ef->sequence, enc_boxes);
                     src_fd = enc_priv_fd;
                     src_sz = static_cast<size_t>(enc_priv_buf.size);
                 }
@@ -962,12 +1061,21 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
         if (cnt == 0) {
             std::snprintf(buf, sizeof(buf), "AI:WARMING UP...");
         } else {
-            std::snprintf(buf, sizeof(buf),
-                          "AI:%s (%.2f) | RGA:%uUS NPU:%uUS | INF:%llu DROP:%llu",
-                          latest_ai.top_label.c_str(), latest_ai.top_score,
-                          latest_ai.rga_time_us, latest_ai.infer_time_us,
-                          static_cast<unsigned long long>(cnt),
-                          static_cast<unsigned long long>(ai_queue.droppedCount()));
+            if (rknn->modelKind() == vp::ModelKind::kYoloV8) {
+                std::snprintf(buf, sizeof(buf),
+                              "AI:YOLOV8 %zu OBJS TOP:%s(%.2f) | RGA:%uUS NPU:%uUS | INF:%llu",
+                              latest_ai.boxes.size(),
+                              latest_ai.top_label.c_str(), latest_ai.top_score,
+                              latest_ai.rga_time_us, latest_ai.infer_time_us,
+                              static_cast<unsigned long long>(cnt));
+            } else {
+                std::snprintf(buf, sizeof(buf),
+                              "AI:%s (%.2f) | RGA:%uUS NPU:%uUS | INF:%llu DROP:%llu",
+                              latest_ai.top_label.c_str(), latest_ai.top_score,
+                              latest_ai.rga_time_us, latest_ai.infer_time_us,
+                              static_cast<unsigned long long>(cnt),
+                              static_cast<unsigned long long>(ai_queue.droppedCount()));
+            }
         }
         return std::string(buf);
     };
@@ -1149,9 +1257,19 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
                             auto hud = buildHudInfo(tag, opts, camera, display,
                                                     metrics.latestSnapshot(), cur_osd_fps);
                             hud.extra_line = format_ai_line();
-                            auto boxes = buildDemoBoxes(cur_ns, start_ns,
-                                                        display.width(), display.height(),
-                                                        opts.osd_demo_box);
+                            std::vector<vp::OsdBox> boxes;
+                            if (rknn && rknn->modelKind() == vp::ModelKind::kYoloV8) {
+                                std::vector<vp::DetectionBox> dets;
+                                {
+                                    std::lock_guard<std::mutex> lk(ai_res_mutex);
+                                    dets = latest_ai.boxes;
+                                }
+                                boxes = buildAiOsdBoxes(dets, camera.width(), camera.height(), dst_rect);
+                            } else {
+                                boxes = buildDemoBoxes(cur_ns, start_ns,
+                                                       display.width(), display.height(),
+                                                       opts.osd_demo_box);
+                            }
                             uint64_t us = osd_renderer.renderFrame(
                                 osd_bufs[st.back_osd], static_cast<size_t>(st.back_osd),
                                 hud, boxes, true);
@@ -1196,9 +1314,19 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
                 auto hud = buildHudInfo(tag, opts, camera, display,
                                         metrics.latestSnapshot(), cur_osd_fps);
                 hud.extra_line = format_ai_line();
-                auto boxes = buildDemoBoxes(cur_ns, start_ns,
-                                            display.width(), display.height(),
-                                            opts.osd_demo_box);
+                std::vector<vp::OsdBox> boxes;
+                if (rknn && rknn->modelKind() == vp::ModelKind::kYoloV8) {
+                    std::vector<vp::DetectionBox> dets;
+                    {
+                        std::lock_guard<std::mutex> lk(ai_res_mutex);
+                        dets = latest_ai.boxes;
+                    }
+                    boxes = buildAiOsdBoxes(dets, camera.width(), camera.height(), dst_rect);
+                } else {
+                    boxes = buildDemoBoxes(cur_ns, start_ns,
+                                           display.width(), display.height(),
+                                           opts.osd_demo_box);
+                }
                 uint64_t us = osd_renderer.renderFrame(
                     osd_bufs[st.back_osd], static_cast<size_t>(st.back_osd),
                     hud, boxes, true);
@@ -1251,12 +1379,18 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
             uint64_t cnt = ai_count.load(std::memory_order_relaxed);
             double avg_r = cnt ? static_cast<double>(ai_rga_us_sum.load()) / cnt : 0.0;
             double avg_i = cnt ? static_cast<double>(ai_infer_us_sum.load()) / cnt : 0.0;
+            size_t obj_cnt = 0;
+            {
+                std::lock_guard<std::mutex> lk(ai_res_mutex);
+                obj_cnt = latest_ai.boxes.size();
+            }
             std::ostringstream aoss;
             aoss << std::fixed << std::setprecision(1)
                  << " ai_cnt=" << cnt
                  << " rga_us=" << avg_r
                  << " npu_us=" << avg_i
-                 << " ai_drop=" << ai_queue.droppedCount();
+                 << " ai_drop=" << ai_queue.droppedCount()
+                 << " objs=" << obj_cnt;
             extra += aoss.str();
         }
         if (metrics.maybeReportWindow(rep_ns, tag, extra) && opts.enable_osd) {
@@ -1354,6 +1488,7 @@ int runCameraPipeline(const AppOptions& opts, bool zerocopy) {
              << " avg_rga_us=" << avg_r
              << " avg_infer_us=" << avg_i
              << " ai_drop=" << ai_queue.droppedCount()
+             << " objs=" << latest_ai.boxes.size()
              << " top=" << latest_ai.top_label << "(" << latest_ai.top_score << ")";
         summary_extra += aoss.str();
     }
@@ -1828,6 +1963,22 @@ int main(int argc, char** argv) {
                 std::cerr << "[CLI] Invalid --npu-core: " << v << " (auto|0|1|01)\n";
                 return 2;
             }
+        } else if (std::strcmp(arg, "--conf") == 0 && i + 1 < argc) {
+            char* end = nullptr;
+            float val = std::strtof(argv[++i], &end);
+            if (!end || *end != '\0' || !(val >= 0.05f && val <= 0.95f)) {
+                std::cerr << "[CLI] Invalid --conf (supported: 0.05..0.95)\n";
+                return 2;
+            }
+            opts.conf_threshold = val;
+        } else if (std::strcmp(arg, "--nms") == 0 && i + 1 < argc) {
+            char* end = nullptr;
+            float val = std::strtof(argv[++i], &end);
+            if (!end || *end != '\0' || !(val >= 0.10f && val <= 0.90f)) {
+                std::cerr << "[CLI] Invalid --nms (supported: 0.10..0.90)\n";
+                return 2;
+            }
+            opts.nms_threshold = val;
         } else if (std::strcmp(arg, "--encode") == 0 && i + 1 < argc) {
             std::string v = argv[++i];
             if (v == "none" || v == "h264" || v == "h265" || v == "mjpeg") {

@@ -25,6 +25,7 @@ struct DetectionBox {
     float y2 = 0.0f;
     float score = 0.0f;
     int class_id = -1;
+    std::string label;
 };
 
 /** 异步 AI 模型输出（仅回传轻量元数据与源帧时间戳，不阻塞显示帧率）。 */

@@ -58,16 +58,29 @@ void packEthHeaderBE(const EthFrameHeader& hdr, uint8_t out[kEthHeaderSize]) {
 }
 
 std::string serializeInferMeta(const InferResult& res) {
-    char buf[256];
-    std::snprintf(buf, sizeof(buf),
+    std::string out;
+    out.reserve(512);
+    char head[256];
+    std::snprintf(head, sizeof(head),
                   "{\"cam\":%u,\"seq\":%llu,\"pts_ns\":%llu,\"rga_us\":%u,\"infer_us\":%u,"
-                  "\"top\":\"%s\",\"score\":%.4f,\"boxes\":%zu}",
+                  "\"top\":\"%s\",\"score\":%.4f,\"count\":%zu,\"boxes\":[",
                   res.cam_id,
                   static_cast<unsigned long long>(res.sequence),
                   static_cast<unsigned long long>(res.pts_ns),
                   res.rga_time_us, res.infer_time_us,
                   res.top_label.c_str(), res.top_score, res.boxes.size());
-    return std::string(buf);
+    out += head;
+    const size_t limit = std::min<size_t>(8, res.boxes.size());
+    for (size_t i = 0; i < limit; ++i) {
+        const auto& b = res.boxes[i];
+        char item[128];
+        std::snprintf(item, sizeof(item),
+                      "%s{\"cls\":\"%s\",\"s\":%.2f,\"x1\":%.0f,\"y1\":%.0f,\"x2\":%.0f,\"y2\":%.0f}",
+                      (i ? "," : ""), b.label.c_str(), b.score, b.x1, b.y1, b.x2, b.y2);
+        out += item;
+    }
+    out += "]}";
+    return out;
 }
 
 // ==================== UdpEthTransport ====================

@@ -17,10 +17,16 @@ enum class NpuCoreMode {
     kCore01,
 };
 
+enum class ModelKind {
+    kUnknown,
+    kClassifier,
+    kYoloV8,
+};
+
 /**
  * M5 RKNN Runtime 2.1.0 零拷贝异步推理引擎。
  * - 通过 rknn_create_mem() 分配输入 DMA-BUF（inputDmabufFd），供 RGA 直接写入；
- * - 支持分类模型（如板端预装 mobilenet_v1.rknn）及多输出检测头通用元信息回传；
+ * - 自动识别分类模型（mobilenet_v1.rknn）与 YOLOv8 RKOPT 6/9 输出检测头（DFL+NMS+Letterbox 反映射）；
  * - 支持 NPU 核心调度对比（auto / core0 / core1 / core0+1）。
  */
 class RknnEngine {
@@ -28,7 +34,8 @@ public:
     struct Config {
         std::string model_path;
         NpuCoreMode core_mode = NpuCoreMode::kAuto;
-        float conf_threshold = 0.25f;
+        float conf_threshold = 0.30f;
+        float nms_threshold = 0.45f;
     };
 
     explicit RknnEngine(Config cfg);
@@ -47,9 +54,15 @@ public:
     uint32_t inputWidth() const { return in_w_; }
     uint32_t inputHeight() const { return in_h_; }
     uint32_t inputChannels() const { return in_c_; }
-    bool isClassifier() const { return is_classifier_; }
+    ModelKind modelKind() const { return model_kind_; }
+    bool isClassifier() const { return model_kind_ == ModelKind::kClassifier; }
+
+    static const char* cocoClassName(int class_id);
 
 private:
+    void decodeYoloV8(const std::vector<rknn_output>& outputs,
+                      const LetterboxMeta& lb, InferResult& out) const;
+
     Config cfg_;
     rknn_context ctx_ = 0;
     rknn_input_output_num io_num_{};
@@ -59,7 +72,7 @@ private:
     uint32_t in_w_ = 0;
     uint32_t in_h_ = 0;
     uint32_t in_c_ = 0;
-    bool is_classifier_ = false;
+    ModelKind model_kind_ = ModelKind::kUnknown;
     std::vector<uint8_t> model_data_;
 };
 

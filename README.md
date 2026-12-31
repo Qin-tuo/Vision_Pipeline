@@ -57,7 +57,11 @@ sudo ./build/vision_app --mode zerocopy --osd --rotate 180 --duration 5  # 验�
 sudo ./build/vision_app --mode multicam --cams 3 --max-skew-ms 25 --duration 6
 sudo ./build/vision_app --mode multicam --cams 3 --mock-drop-cam 2 --mock-drop-at 2 --mock-drop-len 2 --duration 7
 
-# M5: RGA + RKNN 2.1.0 零拷贝异步推理（先 auto 再对比 01 双核）& RGA 90°/270° 旋转
+# M5: 下载 RK3576 YOLOv8n INT8 模型并运行实时目标检测（HDMI 硬件 OSD + WebRTC 带框）
+./scripts/download_yolov8n.sh
+sudo ./build/vision_app --mode zerocopy --osd --rknn-model models/yolov8n_rk3576_i8.rknn --npu-core 01 --conf 0.30 --nms 0.45
+
+# M5: RGA + RKNN 2.1.0 零拷贝异步推理（分类模型对比 auto vs 01 双核）& RGA 90°/270° 旋转
 sudo ./build/vision_app --mode zerocopy --osd --rknn-model /usr/share/RK3576/mobilenet_v1.rknn --npu-core auto --duration 8
 sudo ./build/vision_app --mode zerocopy --osd --rknn-model /usr/share/RK3576/mobilenet_v1.rknn --npu-core 01 --duration 8
 sudo ./build/vision_app --mode zerocopy --rotate 90 --duration 5
